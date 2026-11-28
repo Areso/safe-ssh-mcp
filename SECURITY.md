@@ -92,9 +92,14 @@ learning about the machines and networks it can reach. These are accepted risks:
   to hosts in `known_hosts`, but `accept_new_hostkey` is a tool argument, so the model can
   lift that limit.
 - **The remote host's network.** `check_tcp_connect` probes any host and port,
-  `get_dns_lookup` resolves any name, and the route, socket and connection tools show the
-  host's peers. A hostile caller can map what the remote host can reach, one call at a
-  time. Limit that on the remote host (egress rules), not in the server.
+  `check_http` tells which paths answer behind it, `get_dns_lookup` resolves any name, and
+  the route, socket, connection and neighbor tools show the host's peers. A hostile caller
+  can map what the remote host can reach, one call at a time. Limit that on the remote host
+  (egress rules), not in the server.
+- **What a GET does.** `check_http` sends one GET request (no query string, no redirects
+  followed, the body discarded) to any address, `localhost` included. The remote host stays
+  as it was, but an app that changes state on a GET will do so. What a GET does on your
+  apps is up to you.
 
 ## Hardening advice
 

@@ -895,31 +895,60 @@ SYSTEMD_UNIT_NAME_RULES = (
     f"at most {SYSTEMD_UNIT_NAME_MAX} characters (e.g. nginx, sshd.service, user@1000.service)."
 )
 
-def systemd_unit_name_error(name: Any) -> Optional[str]:
+def systemd_unit_name_error(name: Any, what: str = "daemon") -> Optional[str]:
     """
     Says what is wrong with a systemd unit name, or returns None when it is valid.
     A name may not start with '-' (systemctl would read it as an option, e.g.
     -H user@host), so the units '-.mount' and '-.slice' cannot be asked for.
+    what is the argument's name in the messages ("Invalid daemon name", "Invalid service name").
     """
     if not isinstance(name, str):
-        return f"Invalid daemon name: it must be a string, got {type(name).__name__}. {SYSTEMD_UNIT_NAME_RULES}"
+        return f"Invalid {what} name: it must be a string, got {type(name).__name__}. {SYSTEMD_UNIT_NAME_RULES}"
     if name == "":
-        return f"Invalid daemon name: it is empty. {SYSTEMD_UNIT_NAME_RULES}"
+        return f"Invalid {what} name: it is empty. {SYSTEMD_UNIT_NAME_RULES}"
     # the name is echoed back cut short, so a huge input does not make a huge error
     shown = repr(name[:SYSTEMD_UNIT_NAME_SHOWN_MAX]) + ("..." if len(name) > SYSTEMD_UNIT_NAME_SHOWN_MAX else "")
     if len(name) > SYSTEMD_UNIT_NAME_MAX:
-        return f"Invalid daemon name {shown}: it is {len(name)} characters long. {SYSTEMD_UNIT_NAME_RULES}"
+        return f"Invalid {what} name {shown}: it is {len(name)} characters long. {SYSTEMD_UNIT_NAME_RULES}"
     if not re.fullmatch(r"[a-zA-Z0-9]", name[0]):
-        return f"Invalid daemon name {shown}: it starts with {name[0]!r}. {SYSTEMD_UNIT_NAME_RULES}"
+        return f"Invalid {what} name {shown}: it starts with {name[0]!r}. {SYSTEMD_UNIT_NAME_RULES}"
     if not SYSTEMD_UNIT_NAME_PATTERN.fullmatch(name):
         bad = sorted(set(re.sub(r"[a-zA-Z0-9.\-_@:]", "", name)))
-        return (f"Invalid daemon name {shown}: it contains {', '.join(repr(c) for c in bad)}. "
+        return (f"Invalid {what} name {shown}: it contains {', '.join(repr(c) for c in bad)}. "
                 f"{SYSTEMD_UNIT_NAME_RULES}")
     return None
 
-def is_valid_systemd_unit_name(name: Any) -> bool:
-    """Checks that the value is a systemd unit name systemctl cannot read as an option."""
-    return systemd_unit_name_error(name) is None
+# A program name as `command -v` looks it up in PATH: no path (the tool answers "is this
+# program installed", not "is there an executable file here"), and no leading '-', which
+# `command` would read as its own option and answer "installed" (`command -v -p`)
+BINARY_NAME_MAX = 255
+BINARY_NAME_SHOWN_MAX = 60
+BINARY_NAME_PATTERN = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._+-]*")
+BINARY_NAME_RULES = (
+    "Allowed: ASCII letters, digits and . _ + - , starting with a letter or digit, "
+    f"at most {BINARY_NAME_MAX} characters, no path (e.g. nginx, docker-compose, g++, python3.12)."
+)
+
+def binary_name_error(name: Any) -> Optional[str]:
+    """Says what is wrong with a program name, or returns None when it is valid."""
+    if not isinstance(name, str):
+        return f"Invalid binary name: it must be a string, got {type(name).__name__}. {BINARY_NAME_RULES}"
+    if name == "":
+        return f"Invalid binary name: it is empty. {BINARY_NAME_RULES}"
+    # the name is echoed back cut short, so a huge input does not make a huge error
+    shown = repr(name[:BINARY_NAME_SHOWN_MAX]) + ("..." if len(name) > BINARY_NAME_SHOWN_MAX else "")
+    if len(name) > BINARY_NAME_MAX:
+        return f"Invalid binary name {shown}: it is {len(name)} characters long. {BINARY_NAME_RULES}"
+    if "/" in name:
+        return (f"Invalid binary name {shown}: it is a path. Give the program name only; "
+                f"it is looked up in the PATH of the SSH session. {BINARY_NAME_RULES}")
+    if not re.fullmatch(r"[a-zA-Z0-9]", name[0]):
+        return f"Invalid binary name {shown}: it starts with {name[0]!r}. {BINARY_NAME_RULES}"
+    if not BINARY_NAME_PATTERN.fullmatch(name):
+        bad = sorted(set(re.sub(r"[a-zA-Z0-9._+-]", "", name)))
+        return (f"Invalid binary name {shown}: it contains {', '.join(repr(c) for c in bad)}. "
+                f"{BINARY_NAME_RULES}")
+    return None
 
 # Finds how to become root without a password prompt: nothing when already root, else
 # `sudo -n` or `doas -n` (Alpine), whichever the host has. -n makes them fail at once
@@ -1215,6 +1244,12 @@ def get_inode_usage(
     """
     return run_ssh_command(host, user, INODE_USAGE_CMD, port, password, key_path, timeout, accept_new_hostkey)
 
+# Shell metacharacters rejected in the paths and the grep filter that get_disk_usage,
+# get_list_of_files, get_list_of_files_with_filter and get_lockfiles take
+# (see decision_records/input_validation.md). The values are also
+# shell-quoted; this keeps out values that only make sense as shell code.
+FORBIDDEN_CHARS = r'[|&;<>()$`{}]'
+
 @mcp.tool()
 def get_disk_usage(
     host: str,
@@ -1238,7 +1273,6 @@ def get_disk_usage(
         if not os.path.isabs(abs_path):
             return {"ok": False, "error": "Path must be absolute"}
 
-    FORBIDDEN_CHARS = r'[|&;<>()$`{}]'
     if re.search(FORBIDDEN_CHARS, abs_path):
         return {"ok": False, "error": "Path contains forbidden characters |&;<>()$`{}"}
 
@@ -1267,8 +1301,6 @@ def get_list_of_files(
     Collects list of files for a specific abs path from a remote Linux host via SSH.
     Returns with -lah option
     """
-    FORBIDDEN_CHARS = r'[|&;<>()$`{}]'
-
     if not isinstance(abs_path, str):
         logger.error(f"get_list_of_files tool: Path must be string")
         return {"ok": False, "error": "Path must be a string"}
@@ -1309,8 +1341,6 @@ def get_list_of_files_with_filter(
     Collects list of files for a specific abs path with filter (grep) applied from a remote Linux host via SSH.
     -lah option is applied.
     """
-    FORBIDDEN_CHARS = r'[|&;<>()$`{}]'
-    
     if not isinstance(abs_path, str):
         logger.error(f"get_list_of_files_with_filter tool: Path must be string")
         return {"ok": False, "error": "Path must be a string"}
@@ -1389,13 +1419,14 @@ def get_lockfiles(
     on disk. Only these forms are caught, so that package names and versions stay intact:
     a secret written another way is still shown. ${VAR} placeholders stay visible.
     """
-    FORBIDDEN_CHARS = r'[|&;<>()$`{}]'
     MAX_PATHS = 10
 
     if not isinstance(abs_paths, list) or not abs_paths:
         return {"ok": False, "error": "abs_paths must be a non-empty list of absolute paths"}
     if len(abs_paths) > MAX_PATHS:
         return {"ok": False, "error": f"At most {MAX_PATHS} paths are allowed"}
+    if not isinstance(include_contents, bool):
+        return {"ok": False, "error": "Invalid value of include_contents, should be Boolean"}
     if not isinstance(max_depth, int) or isinstance(max_depth, bool) or not (1 <= max_depth <= 10):
         return {"ok": False, "error": "Invalid value of max_depth, should be Integer from 1 to 10"}
 
@@ -1458,16 +1489,13 @@ def get_is_installed(
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Checks whether a binary/command is installed and callable on a remote Linux host via SSH.
+    Checks whether a binary/command is installed and callable on a remote Linux host via SSH
+    (command -v, in the PATH of the SSH session). binary is a program name, not a path:
+    ASCII letters, digits and . _ + - , starting with a letter or digit (e.g. nginx, g++).
     """
-    FORBIDDEN_CHARS = r'[|&;<>()$`{}]'
-    
-    if not isinstance(binary, str):
-        logger.error(f"get_is_installed tool: Binary name must be string")
-        return {"ok": False, "error": "Binary name must be a string"}
-    if re.search(FORBIDDEN_CHARS, binary):
-        logger.error(f"get_is_installed tool: Binary name contains forbidden characters |&;<>()$`")
-        return {"ok": False, "error": "Binary name contains forbidden characters |&;<>()$`{}"}
+    error = binary_name_error(binary)
+    if error:
+        return {"ok": False, "error": error}
     quoted_binary = shlex.quote(binary)
 
     cmd = f"if command -v {quoted_binary} >/dev/null 2>&1; then echo 'installed'; else echo 'not installed'; fi"
@@ -3981,6 +4009,52 @@ def get_ip_route(
     cmd = "echo '== IPv4 =='; ip route show; echo '== IPv6 =='; ip -6 route show"
     return run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
 
+IP_NEIGH_NO_IP_HEADER = (
+    "# ip neigh is not available: IPv4 neighbors from /proc/net/arp "
+    "(Flags 0x2 complete, 0x0 incomplete, 0x6 permanent); IPv6 neighbors are not shown"
+)
+# ip neigh reads the kernel's neighbor table (ARP for IPv4, NDP for IPv6): no root, and
+# nothing is sent on the network. Where there is no ip, or a BusyBox ip built without
+# neigh, /proc/net/arp still has the IPv4 table; the IPv6 one is only reachable by netlink.
+def ip_neigh_cmd(details: bool = False) -> str:
+    """Builds the get_ip_neigh command; details adds -s (iproute2 and BusyBox both take it):
+    'ref N used A/B/C probes N' per entry, seconds since last used / confirmed / updated."""
+    ip = "ip -s" if details else "ip"
+    return (
+        f"if command -v ip >/dev/null 2>&1 && v4=$({ip} -4 neigh show 2>/dev/null); then "
+        "echo '== IPv4 =='; printf '%s\\n' \"${v4:-(no IPv4 neighbors)}\"; "
+        f"v6=$({ip} -6 neigh show) || exit; "
+        "echo '== IPv6 =='; printf '%s\\n' \"${v6:-(no IPv6 neighbors)}\"; "
+        f"else echo {shlex.quote(IP_NEIGH_NO_IP_HEADER)}; cat /proc/net/arp; fi"
+    )
+
+@mcp.tool()
+def get_ip_neigh(
+    host: str,
+    user: str,
+    details: bool = False,
+    port: int = 22,
+    password: Optional[str] = None,
+    key_path: Optional[str] = None,
+    timeout: int = TIMEOUT_DEFAULT_S,
+    accept_new_hostkey: bool = False,
+) -> Dict[str, Any]:
+    """
+    Lists the neighbor (ARP / NDP) table of a remote Linux host via SSH, like arp -a
+    (ip -4 neigh show, ip -6 neigh show): each neighbor's IP, interface, MAC (lladdr), the
+    `router` flag and its state. REACHABLE / STALE: the neighbor answered; FAILED /
+    INCOMPLETE: an address that does not answer ARP (a gateway that is gone, a wrong VLAN);
+    PERMANENT: a static entry. Reads the kernel's table only: it sends nothing on the network.
+    details=True (ip -s neigh) adds 'used A/B/C' to each entry: seconds since it was last
+    used / confirmed / updated, which tells a STALE entry seen a minute ago from a long-dead one.
+    Where ip neigh is not available, the output starts with a '# ip neigh is not available'
+    line and lists /proc/net/arp instead (IPv4 only, no timers).
+    """
+    if not isinstance(details, bool):
+        return {"ok": False, "error": "Invalid value of details, should be Boolean"}
+    cmd = ip_neigh_cmd(details)
+    return run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+
 @mcp.tool()
 def get_dns_lookup(
     name: str,
@@ -4088,6 +4162,144 @@ def check_tcp_connect(
     )
     return run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
 
+# check_http builds the URL from parts, so the caller never gives one: a closed list of
+# schemes (curl knows file://, dict://, gopher://, ...), a validated host and port, and a
+# path of plain characters with no query string, fragment or %-encoding (see
+# decision_records/check_http.md)
+HTTP_SCHEMES = ("http", "https")
+HTTP_SCHEME_ERROR = "Invalid scheme, should be one of: " + ", ".join(HTTP_SCHEMES)
+HTTP_PATH_MAX_LENGTH = 512
+HTTP_PATH_PATTERN = re.compile(r"/[A-Za-z0-9._~/-]*")
+HTTP_PATH_ERROR = (
+    f"Invalid path. Use an absolute path of at most {HTTP_PATH_MAX_LENGTH} characters: ASCII "
+    "letters, digits and '. _ ~ / -', starting with '/' (e.g. '/healthz'). No query string "
+    "('?'), fragment ('#'), %-encoding or '..' segment."
+)
+# The connect timeout includes DNS: 10 s leaves room for one retry of the resolver, which
+# waits 5 s for a lost query (glibc's default)
+HTTP_CONNECT_TIMEOUT_S = 10
+HTTP_MAX_TIME_S = 20
+HTTP_NO_CLIENT_ERROR = "neither curl nor wget is installed on this host"
+HTTP_WGET_HEADER = (
+    "# curl is not installed: wget --spider (status lines and Location only, no timings)"
+)
+# BusyBox wget has no option to stop at a redirect
+HTTP_BUSYBOX_WGET_NOTE = "# BusyBox wget follows redirects: one status line per hop"
+# One "name: value" line per field. Nothing in it needs a newer curl than 7.76 (RHEL 9).
+HTTP_CURL_WRITE_OUT = "".join(f"{name}: %{{{name}}}\\n" for name in (
+    "http_code", "http_version", "remote_ip", "remote_port", "redirect_url",
+    "ssl_verify_result", "time_namelookup", "time_connect", "time_appconnect",
+    "time_starttransfer", "time_total",
+))
+# A redirect target and a Location header are shown without their query string and
+# fragment: that is where tokens (OAuth state, signed URLs) go
+HTTP_STRIP_QUERY_SED = r"/^redirect_url:/s/[?#].*//; /^ *[Ll]ocation:/s/[?#].*//"
+# wget -S prints every response header; keep the status lines, Location and wget's own
+# messages (wget: ...), as the other headers can carry secrets (Set-Cookie, tokens)
+HTTP_WGET_FILTER_AWK = (
+    "awk 'NF && (tolower($0) ~ /^ *location:/ || /^wget: / || !/^ *[A-Za-z0-9-]+: /)'"
+)
+# Proxy variables change where the request goes; only their names are printed, as a
+# proxy URL can hold a password
+HTTP_PROXY_NAMES = (
+    "p=$(env | awk -F= 'tolower($1) ~ /^(http|https|all|no)_proxy$/ { printf \"%s \", $1 }'); "
+    '[ -z "$p" ] || echo "# proxy variables set: $p"'
+)
+
+def is_valid_http_path(path: Any) -> bool:
+    return (
+        isinstance(path, str)
+        and len(path) <= HTTP_PATH_MAX_LENGTH
+        and HTTP_PATH_PATTERN.fullmatch(path) is not None
+        and ".." not in path.split("/")
+    )
+
+def http_url(scheme: str, target_host: str, target_port: Optional[int], path: str) -> str:
+    """Builds the URL check_http requests; the parts must be validated first."""
+    hostpart = f"[{target_host}]" if ":" in target_host else target_host
+    portpart = "" if target_port is None else f":{target_port}"
+    return f"{scheme}://{hostpart}{portpart}{path}"
+
+def check_http_cmd(url: str) -> str:
+    """Builds the check_http command: curl, else wget --spider. The body is never read:
+    curl writes it to /dev/null, wget --spider does not fetch it."""
+    q = shlex.quote(url)
+    curl = (
+        # -q first: no ~/.curlrc, which could add -o FILE, -k, -L, a proxy, ...
+        "curl -q -sS --fail -o /dev/null --proto =http,https "
+        f"--connect-timeout {HTTP_CONNECT_TIMEOUT_S} --max-time {HTTP_MAX_TIME_S} "
+        f"-w {shlex.quote(HTTP_CURL_WRITE_OUT)} {q}"
+    )
+    gnu_wget = (
+        # --no-config: no wgetrc; GNU wget stops at a redirect with --max-redirect=0
+        f"wget --no-config -S --spider --max-redirect=0 -t 1 -T {HTTP_MAX_TIME_S} {q}"
+    )
+    busybox_wget = f"wget -S --spider -T {HTTP_MAX_TIME_S} {q}"
+    strip = shlex.quote(HTTP_STRIP_QUERY_SED)
+    return (
+        "LC_ALL=C; export LC_ALL; "
+        f"{HTTP_PROXY_NAMES}; "
+        f"if command -v curl >/dev/null 2>&1; then out=$({curl}); rc=$?; "
+        f"""printf '%s\\n' "$out" | sed {strip}; exit "$rc"; fi; """
+        "if command -v wget >/dev/null 2>&1; then "
+        f"echo {shlex.quote(HTTP_WGET_HEADER)}; "
+        "case \"$(wget --version 2>/dev/null)\" in "
+        f"*'GNU Wget'*) out=$({gnu_wget} 2>&1); rc=$? ;; "
+        f"*) echo {shlex.quote(HTTP_BUSYBOX_WGET_NOTE)}; out=$({busybox_wget} 2>&1); rc=$? ;; "
+        "esac; "
+        f"""printf '%s\\n' "$out" | {HTTP_WGET_FILTER_AWK} | sed {strip}; exit "$rc"; fi; """
+        f"echo {shlex.quote(HTTP_NO_CLIENT_ERROR)} >&2; exit 127"
+    )
+
+@mcp.tool()
+def check_http(
+    target_host: str,
+    host: str,
+    user: str,
+    scheme: str = "https",
+    target_port: Optional[int] = None,
+    path: str = "/",
+    port: int = 22,
+    password: Optional[str] = None,
+    key_path: Optional[str] = None,
+    timeout: int = TIMEOUT_DEFAULT_S,
+    accept_new_hostkey: bool = False,
+) -> Dict[str, Any]:
+    """
+    Checks FROM a remote Linux host (reached via SSH) whether an HTTP(S) endpoint answers,
+    with one GET request (curl): the status code, where the time goes and whether TLS
+    verified. USE THIS TOOL for health and status endpoints ('/healthz', '/status') of a
+    service as seen from that host; it is not for reading pages: the response body is
+    never shown. Do not confuse target_host/target_port with host/port, which are the SSH
+    connection to the machine the check runs on.
+    The URL is built from scheme ('http' or 'https'), target_host (a hostname or an
+    IPv4/IPv6 address), target_port (1-65535; default 80 / 443) and path ('/' followed by
+    ASCII letters, digits and '. _ ~ / -'; no query string).
+    Output (curl): http_code, http_version, remote_ip, remote_port, redirect_url (without
+    its query string), ssl_verify_result (0 = verified), and the times in seconds from the
+    start: time_namelookup (DNS), time_connect (TCP), time_appconnect (TLS),
+    time_starttransfer (first byte) and time_total.
+    ok=True means a response with a status below 400. A 4xx/5xx gives ok=False, exit code
+    22, and still all the fields. Redirects are not followed: the 3xx and its redirect_url
+    are the answer; call again for the target. A connection, DNS or TLS failure is in
+    stderr, with http_code 000. A '# proxy variables set:' line names the proxy variables
+    of the SSH session, which may route the request.
+    Where curl is missing (e.g. Alpine), wget --spider is used: status lines, Location and
+    wget's messages, no timings. BusyBox wget follows redirects; GNU wget does not, and a
+    3xx then gives ok=False ('0 redirections exceeded').
+    Fails with exit code 127 if neither curl nor wget is installed on the host.
+    """
+    if not (is_valid_ip_address(target_host) or is_valid_hostname(target_host)):
+        return {"ok": False, "error": TCP_TARGET_ERROR}
+    if scheme not in HTTP_SCHEMES:
+        return {"ok": False, "error": HTTP_SCHEME_ERROR}
+    if target_port is not None and not is_valid_tcp_port(target_port):
+        return {"ok": False, "error": TCP_PORT_ERROR}
+    if not is_valid_http_path(path):
+        return {"ok": False, "error": HTTP_PATH_ERROR}
+    cmd = check_http_cmd(http_url(scheme, target_host, target_port, path))
+    return run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+
 @mcp.tool()
 def get_service_logs_from_journalctl(
     service: str,
@@ -4111,10 +4323,9 @@ def get_service_logs_from_journalctl(
     how many. It is pattern-based: a secret in an unusual form may still be shown, and a
     harmless value that looks like one may be hidden.
     """
-    VALID_SERVICE_PATTERN = re.compile(r"^[a-zA-Z0-9.\-_@:]+$")
-    if not VALID_SERVICE_PATTERN.match(service):
-        return {"ok": False, 
-                "error": f"Invalid service name: '{service}'. Only ASCII alphanumeric characters, '.', '-', '_', '@', and ':' are allowed."}
+    error = systemd_unit_name_error(service, what="service")
+    if error:
+        return {"ok": False, "error": error}
 
     if not is_valid_lines(lines):
         return {"ok": False, "error": LINES_ERROR}

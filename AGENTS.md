@@ -29,8 +29,11 @@ scripts that cover what changed.
 - The live scripts need disposable test VMs (see each script's README). If none are
   running, say so; do not skip the live run silently.
 - Before every A/B `fleet` or `timeouts` run, rewrite `scripts/ab_test/hosts.txt` (git-ignored)
-  from the VMs that are up now: `doctl list` (a shell alias; where aliases are not loaded,
-  run `python3 ../do_handler/digitalocean_vms.py list`). One line per VM, `NAME USER@PUBLIC_IP`, with the image's distro
+  from the VMs that are up now: first `doctl known-hosts`, so that the VMs' host keys are in
+  `~/.ssh/known_hosts` (without them every call fails with "not found in known_hosts", and
+  the burst of failed logins gets the client throttled by sshd; if some VMs do not answer
+  yet, rerun it after ~30 s), then `doctl list` (both are shell aliases; where aliases are not loaded,
+  run `python3 ../do_handler/digitalocean_vms.py known-hosts` / `list`). One line per VM, `NAME USER@PUBLIC_IP`, with the image's distro
   as NAME (`ubuntu`, `debian`, `fedora`, `centos`, `alpine`, ...); USER is `alpine` on Alpine
   images and `root` on the others. When a kubeadm test cluster is up, add its control plane
   as `ubuntu-k8s root@PUBLIC_IP` (NAME must be unique), so that the kubectl and crictl tools

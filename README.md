@@ -50,8 +50,10 @@ A few examples from each group; `<...>` marks a validated parameter.
 **Network**
 - get_listening_sockets : `ss -tulpn`
 - get_ip_route : `ip route show` and `ip -6 route show`
+- get_ip_neigh : `ip [-s] -4 neigh show` and `ip [-s] -6 neigh show` (the ARP / NDP table, like `arp -a`), or `/proc/net/arp`
 - get_dns_lookup : `getent ahosts <name>` or `dig <name> <record_type>`
 - check_tcp_connect : `nc -vz -w 3 <target_host> <target_port>`
+- check_http : `curl -q -sS --fail -o /dev/null -w ...` on `<scheme>://<target_host>[:<target_port>]<path>`: status, TLS check and timings, never the body (or `wget --spider`)
 
 **Docker**
 - get_docker_ps_all : `docker ps --all`

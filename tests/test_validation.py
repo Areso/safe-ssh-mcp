@@ -193,13 +193,11 @@ class TestSystemdStatusValidation:
         "nginx", "sshd.service", "user@1000.service", "getty@tty1.service",
         "dbus-org.freedesktop:slot1", "systemd-journald.socket", "0day.timer", "a",
     ])
-    def test_is_valid_systemd_unit_name_accepts(self, daemon):
-        assert mcp_ssh.is_valid_systemd_unit_name(daemon) is True
+    def test_systemd_unit_name_error_accepts(self, daemon):
         assert mcp_ssh.systemd_unit_name_error(daemon) is None
 
     @pytest.mark.parametrize("daemon", ["", "-a", "a b", "a\n", None, 5, "a" * 256, "a/b", "a\\x2db"])
-    def test_is_valid_systemd_unit_name_rejects(self, daemon):
-        assert mcp_ssh.is_valid_systemd_unit_name(daemon) is False
+    def test_systemd_unit_name_error_rejects(self, daemon):
         assert mcp_ssh.systemd_unit_name_error(daemon).startswith("Invalid daemon name")
 
     def test_dashes_inside_the_name_pass_after_double_dash(self, mock_run_ssh_command):
@@ -240,6 +238,23 @@ class TestJournalctlValidation:
         result = mcp_ssh.get_service_logs_from_journalctl(service="bad input!", host="h", user="u")
         assert result["ok"] is False
         assert "bad input!" in result["error"]
+
+    @pytest.mark.parametrize("service, reason", [
+        ("-f", "it starts with '-'"),
+        ("nginx\n", "it contains '\\n'"),
+        ("a" * 256, "it is 256 characters long"),
+        (None, "it must be a string"),
+    ])
+    def test_service_uses_the_shared_unit_name_check(self, service, reason, mock_run_ssh_command):
+        result = mcp_ssh.get_service_logs_from_journalctl(service=service, host="h", user="u")
+        assert result == {"ok": False, "error": mcp_ssh.systemd_unit_name_error(service, what="service")}
+        assert result["error"].startswith("Invalid service name") and reason in result["error"]
+        mock_run_ssh_command.assert_not_called()
+
+    @pytest.mark.parametrize("service", ["user@1000.service", "dbus-org.freedesktop:slot1", "a" * 255])
+    def test_service_valid_unit_names_pass(self, service, mock_run_ssh_command):
+        result = mcp_ssh.get_service_logs_from_journalctl(service=service, host="h", user="u")
+        mock_run_ssh_command.assert_called_once()
 
     # -- lines parameter --
 
@@ -465,6 +480,12 @@ class TestLockfilesValidation:
         assert "forbidden characters" in result["error"]
         mock_run_ssh_command.assert_not_called()
 
+    @pytest.mark.parametrize("include_contents", ["false", "true", 0, 1, None])
+    def test_non_boolean_include_contents_rejected(self, include_contents, mock_run_ssh_command):
+        result = mcp_ssh.get_lockfiles(host="h", user="u", abs_paths=["/app"], include_contents=include_contents)
+        assert result == {"ok": False, "error": "Invalid value of include_contents, should be Boolean"}
+        mock_run_ssh_command.assert_not_called()
+
     @pytest.mark.parametrize("max_depth", [0, 11, True, "3"])
     def test_bad_max_depth_rejected(self, max_depth, mock_run_ssh_command):
         result = mcp_ssh.get_lockfiles(host="h", user="u", abs_paths=["/app"], max_depth=max_depth)
@@ -474,6 +495,55 @@ class TestLockfilesValidation:
     def test_path_normalized(self, mock_run_ssh_command):
         result = mcp_ssh.get_lockfiles(host="h", user="u", abs_paths=["/var/www/../app/"])
         assert result["paths"] == ["/var/app"]
+
+
+# ============================================================
+# get_is_installed — binary validation
+# ============================================================
+
+class TestIsInstalledValidation:
+    """Validate binary parameter of get_is_installed (binary_name_error)."""
+
+    @pytest.mark.parametrize("binary", [
+        "ls", "w", "nginx", "docker-compose", "g++", "python3.12", "systemd-resolved",
+        "kubectl_1", "7z", "a" * 255,
+    ])
+    def test_valid_name_accepted(self, binary):
+        assert mcp_ssh.binary_name_error(binary) is None
+
+    @pytest.mark.parametrize("binary, reason", [
+        (123, "it must be a string"),
+        (None, "it must be a string"),
+        ("", "it is empty"),
+        ("a" * 256, "it is 256 characters long"),
+        ("/usr/sbin/nginx", "it is a path"),
+        ("bin/ls", "it is a path"),
+        ("-p", "it starts with '-'"),
+        ("-V", "it starts with '-'"),
+        (".hidden", "it starts with '.'"),
+        ("a b", "it contains ' '"),
+        ("nc;id", "it contains ';'"),
+        ("$(id)", "it starts with '$'"),
+        ("x'y", "it contains \"'\""),
+        ("ls\n", "it contains '\\n'"),
+        ("*", "it starts with '*'"),
+    ])
+    def test_invalid_name_rejected(self, binary, reason, mock_run_ssh_command):
+        error = mcp_ssh.binary_name_error(binary)
+        assert error.startswith("Invalid binary name") and reason in error
+        assert mcp_ssh.BINARY_NAME_RULES in error
+        result = mcp_ssh.get_is_installed(host="h", user="u", binary=binary)
+        assert result == {"ok": False, "error": error}
+        mock_run_ssh_command.assert_not_called()
+
+    def test_long_name_is_shown_cut_short(self):
+        error = mcp_ssh.binary_name_error("a" * 300)
+        assert "'" + "a" * 60 + "'..." in error and "a" * 61 not in error
+
+    def test_valid_binary_is_quoted(self, mock_run_ssh_command):
+        mcp_ssh.get_is_installed(host="h", user="u", binary="docker-compose")
+        cmd = mock_run_ssh_command.call_args[0][2]
+        assert cmd == "if command -v docker-compose >/dev/null 2>&1; then echo 'installed'; else echo 'not installed'; fi"
 
 
 # ============================================================

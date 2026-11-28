@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > **Pre-1.0 note:** While the version is `0.x`, the tool surface (tool names and
 > parameters) is still considered unstable and may change between minor releases.
+## 0.3.4 - 2026-11-28
+### Added
+- `get_ip_neigh(details=False)`: the neighbor (ARP / NDP) table of the host, like `arp -a`
+  (`ip -4 neigh show`, `ip -6 neigh show`): IP, interface, MAC, `router` flag and state
+  (REACHABLE, STALE, FAILED, INCOMPLETE, PERMANENT). `details=True` (`ip -s neigh`) adds
+  the seconds since each entry was last used / confirmed / updated. Reads the kernel's table
+  only; nothing is sent on the network. Where `ip neigh` is not available, the IPv4 table
+  from `/proc/net/arp`, with a note that IPv6 neighbors are not shown. BusyBox `ip` (Alpine)
+  has `neigh` and `-s`.
+- `check_http(target_host, scheme="https", target_port=None, path="/")`: one GET from the
+  host (`curl -q -sS --fail -o /dev/null -w ...`): status code, HTTP version, remote IP and
+  port, redirect target (without its query string), TLS verification result and timings
+  (DNS, TCP, TLS, first byte, total). The body and the response headers are never shown,
+  redirects are not followed, the URL is built from validated parts (no query string). Where
+  curl is missing (Alpine), `wget --spider` with the status lines and `Location` only. See
+  [decision_records/check_http.md](decision_records/check_http.md).
+
+### Changed
+- Stricter shared input validation (`get_is_installed`, `get_service_logs_from_journalctl`, `get_lockfiles`), one `FORBIDDEN_CHARS`, unused `is_valid_systemd_unit_name` removed; see [decision_records/input_validation.md](decision_records/input_validation.md).
+- Bumped some dependecies in uv.lock
+
 ## 0.3.3 - 2026-11-25
 ### Added
 - `get_lspci`: the PCI devices of the host (`lspci -nnk`): class, `[vendor:device]` IDs and

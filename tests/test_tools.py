@@ -2813,6 +2813,77 @@ def test_ip_route_covers_ipv4_and_ipv6(mock_run_ssh_command):
     assert cmd == "echo '== IPv4 =='; ip route show; echo '== IPv6 =='; ip -6 route show"
 
 
+def test_ip_neigh_sends_its_command(mock_run_ssh_command):
+    mcp_ssh.get_ip_neigh(host="h", user="u")
+    cmd = mock_run_ssh_command.call_args[0][2]
+    assert cmd == mcp_ssh.ip_neigh_cmd(False)
+    assert "ip -4 neigh show" in cmd and "ip -6 neigh show" in cmd and "ip -s" not in cmd
+
+
+def test_ip_neigh_details_adds_stats(mock_run_ssh_command):
+    mcp_ssh.get_ip_neigh(host="h", user="u", details=True)
+    cmd = mock_run_ssh_command.call_args[0][2]
+    assert "ip -s -4 neigh show" in cmd and "ip -s -6 neigh show" in cmd
+
+
+@pytest.mark.parametrize("details", ["true", 1, None])
+def test_ip_neigh_rejects_non_boolean_details(mock_run_ssh_command, details):
+    result = mcp_ssh.get_ip_neigh(host="h", user="u", details=details)
+    assert result == {"ok": False, "error": "Invalid value of details, should be Boolean"}
+    mock_run_ssh_command.assert_not_called()
+
+
+def _run_ip_neigh(tmp_path, ip_script=None, details=False):
+    """Runs ip_neigh_cmd(details) locally with a fake `ip` (or none) first on PATH, and a fake
+    /proc/net/arp; returns (exit code, stdout)."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for tool in ("sh", "printf"):
+        path = shutil.which(tool)
+        if path:
+            os.symlink(path, bin_dir / tool)
+    if ip_script is not None:
+        ip = bin_dir / "ip"
+        ip.write_text("#!/bin/sh\n" + ip_script)
+        ip.chmod(0o755)
+    arp = tmp_path / "arp"
+    arp.write_text("IP address       HW type     Flags       HW address            Mask     Device\n"
+                   "10.0.0.1         0x1         0x2         aa:bb:cc:dd:ee:01     *        eth0\n")
+    cat = bin_dir / "cat"
+    cat.write_text(f'#!/bin/sh\n[ "$1" = /proc/net/arp ] && exec {shutil.which("cat")} {arp}\n'
+                   f'exec {shutil.which("cat")} "$@"\n')
+    cat.chmod(0o755)
+    proc = subprocess.run([str(bin_dir / "sh"), "-c", mcp_ssh.ip_neigh_cmd(details)],
+                          env={"PATH": str(bin_dir)}, capture_output=True, text=True)
+    return proc.returncode, proc.stdout
+
+
+def test_ip_neigh_prints_both_families(tmp_path):
+    rc, out = _run_ip_neigh(tmp_path, (
+        'case "$1" in -4) echo "10.0.0.1 dev eth0 lladdr aa:bb:cc:dd:ee:01 REACHABLE" ;; '
+        '-6) echo "fe80::1 dev eth0 lladdr aa:bb:cc:dd:ee:01 router STALE" ;; esac\n'))
+    assert rc == 0
+    assert out == ("== IPv4 ==\n10.0.0.1 dev eth0 lladdr aa:bb:cc:dd:ee:01 REACHABLE\n"
+                   "== IPv6 ==\nfe80::1 dev eth0 lladdr aa:bb:cc:dd:ee:01 router STALE\n")
+
+
+def test_ip_neigh_says_when_a_table_is_empty(tmp_path):
+    rc, out = _run_ip_neigh(tmp_path, "exit 0\n")
+    assert rc == 0
+    assert out == "== IPv4 ==\n(no IPv4 neighbors)\n== IPv6 ==\n(no IPv6 neighbors)\n"
+
+
+@pytest.mark.parametrize("details", [False, True])
+@pytest.mark.parametrize("ip_script", [None, "echo 'ip: unknown command neigh' >&2; exit 1\n"])
+def test_ip_neigh_falls_back_to_proc_net_arp(tmp_path, ip_script, details):
+    rc, out = _run_ip_neigh(tmp_path, ip_script, details)
+    assert rc == 0
+    lines = out.splitlines()
+    assert lines[0] == mcp_ssh.IP_NEIGH_NO_IP_HEADER
+    assert lines[1].startswith("IP address")
+    assert lines[2].startswith("10.0.0.1 ")
+
+
 # ============================================================
 # get_dns_lookup — command building
 # ============================================================
@@ -2903,6 +2974,159 @@ def test_tcp_connect_target_is_not_the_ssh_connection(mock_run_ssh_command):
     assert args[0] == "h"
     assert args[3] == 2222
     assert args[2].endswith("nc -vz -w 3 db.internal 5432")
+
+
+# ============================================================
+# check_http — validation, URL and command
+# ============================================================
+
+@pytest.mark.parametrize("kwargs, url", [
+    ({"target_host": "example.com"}, "https://example.com/"),
+    ({"target_host": "app.internal", "scheme": "http", "target_port": 8080, "path": "/healthz"},
+     "http://app.internal:8080/healthz"),
+    ({"target_host": "2001:db8::1", "target_port": 8443, "path": "/api/v1/status"},
+     "https://[2001:db8::1]:8443/api/v1/status"),
+    ({"target_host": "127.0.0.1", "scheme": "http", "path": "/a_b.c~d-e/"}, "http://127.0.0.1/a_b.c~d-e/"),
+])
+def test_check_http_builds_the_url(mock_run_ssh_command, kwargs, url):
+    mcp_ssh.check_http(host="h", user="u", **kwargs)
+    assert mock_run_ssh_command.call_args[0][2] == mcp_ssh.check_http_cmd(url)
+
+
+@pytest.mark.parametrize("kwargs, error", [
+    ({"target_host": "a b"}, mcp_ssh.TCP_TARGET_ERROR),
+    ({"target_host": "user:pw@example.com"}, mcp_ssh.TCP_TARGET_ERROR),
+    ({"target_host": "example.com/x"}, mcp_ssh.TCP_TARGET_ERROR),
+    ({"target_host": "fe80::1%eth0"}, mcp_ssh.TCP_TARGET_ERROR),
+    ({"scheme": "file"}, mcp_ssh.HTTP_SCHEME_ERROR),
+    ({"scheme": "HTTPS"}, mcp_ssh.HTTP_SCHEME_ERROR),
+    ({"scheme": "gopher"}, mcp_ssh.HTTP_SCHEME_ERROR),
+    ({"target_port": 0}, mcp_ssh.TCP_PORT_ERROR),
+    ({"target_port": 65536}, mcp_ssh.TCP_PORT_ERROR),
+    ({"target_port": True}, mcp_ssh.TCP_PORT_ERROR),
+    ({"target_port": "443"}, mcp_ssh.TCP_PORT_ERROR),
+    ({"path": "healthz"}, mcp_ssh.HTTP_PATH_ERROR),
+    ({"path": "/a?b=1"}, mcp_ssh.HTTP_PATH_ERROR),
+    ({"path": "/a#b"}, mcp_ssh.HTTP_PATH_ERROR),
+    ({"path": "/a%2e%2e/"}, mcp_ssh.HTTP_PATH_ERROR),
+    ({"path": "/../etc/passwd"}, mcp_ssh.HTTP_PATH_ERROR),
+    ({"path": "/a/.."}, mcp_ssh.HTTP_PATH_ERROR),
+    ({"path": "/a b"}, mcp_ssh.HTTP_PATH_ERROR),
+    ({"path": "/a;id"}, mcp_ssh.HTTP_PATH_ERROR),
+    ({"path": "/$(id)"}, mcp_ssh.HTTP_PATH_ERROR),
+    ({"path": "/" + "a" * 512}, mcp_ssh.HTTP_PATH_ERROR),
+    ({"path": None}, mcp_ssh.HTTP_PATH_ERROR),
+])
+def test_check_http_rejects_bad_input(mock_run_ssh_command, kwargs, error):
+    result = mcp_ssh.check_http(host="h", user="u", **{"target_host": "example.com", **kwargs})
+    assert result == {"ok": False, "error": error}
+    mock_run_ssh_command.assert_not_called()
+
+
+def test_check_http_path_allows_dots_inside_names():
+    assert mcp_ssh.is_valid_http_path("/a..b/.well-known/x")
+    assert mcp_ssh.is_valid_http_path("/" + "a" * 511)
+
+
+def test_check_http_curl_flags():
+    cmd = mcp_ssh.check_http_cmd("https://example.com/")
+    curl = cmd.split("out=$(curl ", 1)[1].split(");", 1)[0]
+    assert curl.startswith("-q ")  # -q works only as the first argument
+    assert "-o /dev/null" in curl and "--proto =http,https" in curl
+    for flag in (" -L", "--location", " -k", "--insecure", " -D", " -i ", " -K", " -x "):
+        assert flag not in curl
+
+
+def _run_check_http(tmp_path, tools, env=None):
+    """Runs check_http_cmd locally with fake curl / wget (name -> shell script body) first
+    on PATH; returns (exit code, stdout, stderr)."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for tool in ("sh", "awk", "sed", "env", "printf"):
+        path = shutil.which(tool)
+        if path:
+            os.symlink(path, bin_dir / tool)
+    for name, body in tools.items():
+        script = bin_dir / name
+        script.write_text("#!/bin/sh\n" + body)
+        script.chmod(0o755)
+    cmd = mcp_ssh.check_http_cmd("http://app.internal/healthz")
+    proc = subprocess.run([str(bin_dir / "sh"), "-c", cmd], capture_output=True, text=True,
+                          env={"PATH": str(bin_dir), **(env or {})})
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+def test_check_http_curl_output_strips_the_redirect_query(tmp_path):
+    rc, out, err = _run_check_http(tmp_path, {"curl": (
+        "printf 'http_code: 302\\nredirect_url: https://sso.example/login?state=s3cr3t#x\\n'\n")})
+    assert rc == 0
+    assert out == "http_code: 302\nredirect_url: https://sso.example/login\n"
+
+
+def test_check_http_passes_curl_failure_through(tmp_path):
+    rc, out, err = _run_check_http(tmp_path, {"curl": (
+        "printf 'http_code: 503\\n'; echo 'curl: (22) The requested URL returned error: 503' >&2; exit 22\n")})
+    assert rc == 22
+    assert out == "http_code: 503\n"
+    assert "error: 503" in err
+
+
+def test_check_http_names_proxy_variables_without_values(tmp_path):
+    rc, out, err = _run_check_http(tmp_path, {"curl": "printf 'http_code: 200\\n'\n"},
+                                   env={"https_proxy": "http://user:pw@proxy:3128", "NO_PROXY": "localhost"})
+    assert rc == 0
+    first = out.splitlines()[0]
+    assert first.startswith("# proxy variables set: ")
+    assert "https_proxy" in first and "NO_PROXY" in first and "pw" not in out
+
+
+BUSYBOX_WGET = (
+    'case "$1" in --version) echo "wget: unrecognized option"; exit 1 ;; esac\n'
+    "echo 'Connecting to app.internal (10.0.0.5:80)' >&2\n"
+    "echo '  HTTP/1.1 302 Found' >&2\n"
+    "echo '  Set-Cookie: session=abc123' >&2\n"
+    "echo '  Location: /login?next=%2F&token=t0k3n' >&2\n"
+    "echo '  ' >&2\n"
+    "echo '  HTTP/1.1 503 Service Unavailable' >&2\n"
+    "echo 'wget: server returned error: HTTP/1.1 503 Service Unavailable' >&2\n"
+    "exit 1\n"
+)
+
+
+def test_check_http_busybox_wget_keeps_status_location_and_messages(tmp_path):
+    rc, out, err = _run_check_http(tmp_path, {"wget": BUSYBOX_WGET})
+    assert rc == 1
+    assert out.splitlines() == [
+        mcp_ssh.HTTP_WGET_HEADER,
+        mcp_ssh.HTTP_BUSYBOX_WGET_NOTE,
+        "Connecting to app.internal (10.0.0.5:80)",
+        "  HTTP/1.1 302 Found",
+        "  Location: /login",
+        "  HTTP/1.1 503 Service Unavailable",
+        "wget: server returned error: HTTP/1.1 503 Service Unavailable",
+    ]
+
+
+def test_check_http_gnu_wget_gets_no_config_and_no_redirects(tmp_path):
+    rc, out, err = _run_check_http(tmp_path, {"wget": (
+        'case "$1" in --version) echo "GNU Wget 1.25.0"; exit 0 ;; esac\n'
+        'echo "ARGS=$*" >&2\n'
+        "echo '  HTTP/1.1 200 OK' >&2\n"
+        "echo '  Content-Type: text/html' >&2\n"
+    )})
+    assert rc == 0
+    lines = out.splitlines()
+    assert lines[0] == mcp_ssh.HTTP_WGET_HEADER
+    assert mcp_ssh.HTTP_BUSYBOX_WGET_NOTE not in lines
+    assert "  HTTP/1.1 200 OK" in lines and "  Content-Type: text/html" not in lines
+    args = next(line for line in lines if line.startswith("ARGS="))
+    assert "--no-config" in args and "--max-redirect=0" in args and "--spider" in args
+
+
+def test_check_http_without_curl_or_wget_exits_127(tmp_path):
+    rc, out, err = _run_check_http(tmp_path, {})
+    assert rc == 127
+    assert mcp_ssh.HTTP_NO_CLIENT_ERROR in err
 
 
 # ============================================================
