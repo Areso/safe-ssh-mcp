@@ -6,6 +6,7 @@ See [SECURITY.md](SECURITY.md) for the threat model and how to report a vulnerab
 ## Badges
 [Snyk Vulnerability Database report](https://security.snyk.io/package/pip/safe-ssh-mcp) - security check  
 [![PyPI Downloads](https://static.pepy.tech/personalized-badge/safe-ssh-mcp?period=total&units=ABBREVIATION&left_color=BLACK&right_color=GREEN&left_text=downloads)](https://pepy.tech/projects/safe-ssh-mcp)  
+[![Areso/safe-ssh-mcp MCP server](https://glama.ai/mcp/servers/Areso/safe-ssh-mcp/badges/score.svg)](https://glama.ai/mcp/servers/Areso/safe-ssh-mcp)  
 
 ## Overview
 
