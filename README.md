@@ -1,6 +1,7 @@
 # Safe SSH MCP Server
 A well-scoped SSH MCP server for executing read-only diagnostic commands over SSH.  
 In this project, "safe" refers specifically to the safety of the remote host: the server is designed to prevent modifications to the remote system and reduce the risk of operational harm. Secrets redaction is best-effort but not guaranteed, so keep that in mind with models that retain data or learn from it.  
+See [SECURITY.md](SECURITY.md) for the threat model and how to report a vulnerability.  
 
 ## Badges
 [Snyk Vulnerability Database report](https://security.snyk.io/package/pip/safe-ssh-mcp) - security check  
@@ -154,8 +155,28 @@ so restrict access to the process and avoid putting it in source control.
 4. check_health_stdio.py - check the server's tools and either it's up (stdio transport)
 
 ## Compatibility
-Tested manually on Python3.11 running on MacOS against remote Ubuntu server  
-Autotested with Python 3.11 3.12 3.13 3.14 3.15  
+**Remote hosts.** Besides the unit tests, the tools are checked live against disposable VMs
+(`scripts/ab_test/`, `scripts/redaction_test/`, `scripts/socket_load/`):
+
+| Distro | Login user | What it covers |
+|---|---|---|
+| Ubuntu 24.04 | root | systemd, dpkg, docker |
+| Debian 13 | root | systemd, dpkg, docker |
+| Fedora 44 | root | systemd, rpm |
+| CentOS Stream 10 | root | systemd, rpm, RHEL-family tooling |
+| Alpine 3.24 | unprivileged, `doas -n` | BusyBox, no systemd, apk, no bash |
+| Ubuntu + kubeadm | root | kubectl and crictl against a real cluster |
+
+Hosts need only `sh` and the usual base tools: where a tool is missing (sysstat, `ss`,
+`lscpu`, pciutils, usbutils, GNU `timeout`), the tool falls back to `/proc`, `/sys`,
+`netstat` or BusyBox.
+
+**The server.** Unit tests run in CI on Python 3.11, 3.12, 3.13, 3.14 and 3.15 (Linux).
+Tested manually on macOS with Python 3.11.
+
+**MCP clients.** Any client that speaks MCP over `stdio`, SSE or streamable HTTP. Used
+day to day with Claude Code. Setup notes above for Cursor; an example config for Cline in
+`cline_mcp_settings.json`.
 
 ## STDIO vs HTTP/SSE
 The default transport is `stdio`: the MCP client starts the server as a local process, and nothing listens on the network.
