@@ -44,6 +44,27 @@ scripts that cover what changed.
   plane of a kubeadm test cluster).
 - Report which suites ran and their results (passed / failed counts, failures by name).
 
+## Tool descriptions are short; details go to man/
+
+A tool's docstring is its MCP description, which the client sends to the model with every
+tool list. Keep it to what the tool does, when to use it and a non-obvious parameter, at
+most 300 characters; a tool that redacts says "Values that look like secrets are
+redacted." Output format, fallbacks, limits and running as root go to `man/<tool>.md`,
+which starts with `# <tool>` and the tool's synopsis (`tests/test_man.py` checks both).
+Do not describe what the output already says (header rows, `#` lines). After adding or
+changing a tool, update its page and run `scripts/generate_tools_md.py`.
+
+The server serves every page of `man/` as the resource `man://<page>`, from the copy
+installed with the package (`pyproject.toml`, `data-files`), so a page links the other pages
+by name and anything else by its full URL, never `../` (`tests/test_man.py` checks it).
+
+The MCP prompts (`## == PROMPTS == ##` in `mcp_ssh.py`) name tools; `tests/test_prompts.py`
+fails when one names a tool that does not exist, so update them when renaming a tool.
+
+What all tools share goes once into `SERVER_INSTRUCTIONS` (sent with every session, so a
+few lines: at most 600 characters, checked by `tests/test_man.py`), not into each
+description.
+
 ## No token-shaped strings in the repo
 
 GitHub push protection blocks a push that contains anything shaped like a real secret

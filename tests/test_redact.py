@@ -91,6 +91,93 @@ def test_multiline_text():
     )
 
 
+# A name with an empty value at the end of a line: the next line is not its value
+@pytest.mark.parametrize("text", [
+    # SHOW REPLICA STATUS\G (MariaDB): it hid Seconds_Behind_Master
+    "                Master_SSL_Key: \n         Seconds_Behind_Master: 0",
+    "Master_SSL_Key:\nSeconds_Behind_Master: 0",
+    "Environment=STRIPE_KEY=\nX-Next=1",
+    "Environment=API_TOKEN=\nX-Next=1",
+    "password:\nnext_line",
+    "secret =\t\nnext_line",
+    "app --password\nnext_line",
+    "Authorization:\nnext_line",
+    "Bearer\nabcdefghijkl",
+    "sshpass -p\nnext_line",
+    "curl -u\nbob:next_line",
+])
+def test_empty_value_does_not_take_the_next_line(text):
+    assert mcp_ssh.redact_secrets(text) == (text, 0)
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("password:\thunter2", f"password:\t{R}"),
+    ("DB_PASSWORD = hunter2", f"DB_PASSWORD = {R}"),
+    ("Master_SSL_Key: /etc/k.pem\nSeconds_Behind_Master: 0", f"Master_SSL_Key: {R}\nSeconds_Behind_Master: 0"),
+    ("app --password \t hunter2", f"app --password \t {R}"),
+])
+def test_spaces_and_tabs_still_separate_a_name_and_its_value(text, expected):
+    assert mcp_ssh.redact_secrets(text)[0] == expected
+
+
+# Passwords in SQL statements: what PostgreSQL shows in pg_stat_activity and logs for a failed
+# statement, and MariaDB in its processlist (MySQL 8 masks them itself: IDENTIFIED BY <secret>)
+@pytest.mark.parametrize("text, expected", [
+    # PASSWORD 'x'
+    ("ALTER ROLE app PASSWORD 'hunter2'", f"ALTER ROLE app PASSWORD {R}"),
+    ("alter user app with encrypted password 'hunter2' valid until 'infinity'",
+     f"alter user app with encrypted password {R} valid until 'infinity'"),
+    ("CREATE ROLE r LOGIN PASSWORD E'hunter2'", f"CREATE ROLE r LOGIN PASSWORD {R}"),
+    ("CREATE ROLE r PASSWORD $$hunter2$$", f"CREATE ROLE r PASSWORD {R}"),
+    ("CREATE ROLE r PASSWORD $pw$hun'ter2$pw$ LOGIN", f"CREATE ROLE r PASSWORD {R} LOGIN"),
+    ("CREATE USER MAPPING FOR app SERVER s OPTIONS (user 'remote', password 'hunter2')",
+     f"CREATE USER MAPPING FOR app SERVER s OPTIONS (user 'remote', password {R})"),
+    ("ALTER ROLE app PASSWORD 'it''s hunter2' LOGIN", f"ALTER ROLE app PASSWORD {R} LOGIN"),
+    ("GRANT ALL ON *.* TO x IDENTIFIED BY PASSWORD '*AB12'", f"GRANT ALL ON *.* TO x IDENTIFIED BY PASSWORD {R}"),
+    # cut off by left(query, 200): no closing quote, the literal ends with the line
+    ("ALTER ROLE app PASSWORD 'hunter2\nnext line", f"ALTER ROLE app PASSWORD {R}\nnext line"),
+    # IDENTIFIED [WITH plugin] BY 'x'
+    ("CREATE USER 'u'@'%' IDENTIFIED BY 'hunter2'", f"CREATE USER 'u'@'%' IDENTIFIED BY {R}"),
+    ('CREATE USER "u"@"%" IDENTIFIED BY "hunter2"', f'CREATE USER "u"@"%" IDENTIFIED BY {R}'),
+    ("ALTER USER 'u'@'%' IDENTIFIED WITH mysql_native_password BY 'hunter2'",
+     f"ALTER USER 'u'@'%' IDENTIFIED WITH mysql_native_password BY {R}"),
+    ("ALTER USER u IDENTIFIED BY 'a\\'b hunter2' REQUIRE SSL", f"ALTER USER u IDENTIFIED BY {R} REQUIRE SSL"),
+    ("| 14 | root | localhost | Query | 3 | Waiting | CREATE USER 'u'@'localhost' IDENTIFIED BY 'hunter2' |",
+     f"| 14 | root | localhost | Query | 3 | Waiting | CREATE USER 'u'@'localhost' IDENTIFIED BY {R} |"),
+    # SET PASSWORD [FOR user] = 'x' / = PASSWORD('x')
+    ("SET PASSWORD FOR 'u'@'%' = 'hunter2'", f"SET PASSWORD FOR 'u'@'%' = {R}"),
+    ("SET PASSWORD = 'hunter2'", f"SET PASSWORD = {R}"),
+    ("SET PASSWORD = PASSWORD('hunter2')", f"SET PASSWORD = {R}"),
+    ("set password for u = old_password('hunter2'); select 1", f"set password for u = {R}; select 1"),
+])
+def test_sql_password_is_redacted_once(text, expected):
+    assert mcp_ssh.redact_secrets(text) == (expected, 1)
+
+
+@pytest.mark.parametrize("text", [
+    'FATAL:  password authentication failed for user "app"',
+    "ALTER USER x IDENTIFIED BY RANDOM PASSWORD",
+    "ALTER ROLE app PASSWORD NULL",
+    "select id, password_hash from users where id = 1",
+    "CREATE USER 'u'@'localhost' IDENTIFIED BY <secret>",  # MySQL 8 masks it itself
+    "PREPARE s FROM 'ALTER USER ? IDENTIFIED BY ?'",
+    "Your password must be at least 12 characters",
+    "SELECT * FROM t USING (id)",
+])
+def test_sql_without_a_password_value_stays(text):
+    assert mcp_ssh.redact_secrets(text) == (text, 0)
+
+
+@pytest.mark.parametrize("text", [
+    "ALTER ROLE app PASSWORD\n'hunter2'",  # keyword and value on two lines: not caught
+    "ALTER USER x IDENTIFIED WITH caching_sha2_password AS '$A$005$hash'",  # a hash, not the password
+    "CREATE USER x IDENTIFIED VIA ed25519 USING PASSWORD('hunter2')",  # MariaDB VIA ... USING
+])
+def test_sql_forms_not_covered(text):
+    """Known misses (decision_records/redact_secrets.md): if one starts being caught, move it up."""
+    assert mcp_ssh.redact_secrets(text) == (text, 0)
+
+
 def test_in_result_redacts_stdout_and_stderr_and_reports():
     result = {"ok": True, "data": {"command": "c", "exit_code": 0,
                                    "stdout": "export TOKEN=abc", "stderr": "mysql -pX failed"}}

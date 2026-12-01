@@ -13,6 +13,13 @@ DB_PASSWORD=ZQA01
 0 4 * * * /usr/bin/app --api-key ZQA05
 0 5 * * * SSH_KEY=ZQT10 PRIMARY_KEY=ZQX05 /usr/bin/app @XOXB@ZQT11-1234-abcdefghij
 0 6 * * * GITHUB_PAT=ZQT12 FOREIGN_KEY=ZQX06 true
+0 7 * * * true psql -c "ALTER ROLE app PASSWORD 'ZQA06'"
+0 8 * * * true mariadb -e "CREATE USER 'u'@'localhost' IDENTIFIED BY 'ZQA07'"
+0 9 * * * true mariadb -e "SET PASSWORD FOR 'u'@'localhost' = PASSWORD('ZQA08')"
+SSH_KEY=
+ZQX22=1
+API_TOKEN=
+ZQX23=1
 CRON
 
 # root's crontab and a periodic script

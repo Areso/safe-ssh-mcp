@@ -13,7 +13,7 @@ These tools run their command as root when the login user is not root:
   docker daemon (added 2026-11-12, see "Docker tools" below);
 - `get_listening_sockets` — always, but falls back to the login user if escalation is
   refused (added 2026-11-12, see "Tools that fall back" below).
-- `get_process_files` — the same, for its `/proc` part only (added 2026-11-17, see
+- `get_process_executable_files` (named `get_process_files` until 2026-11-30) — the same, for its `/proc` part only (added 2026-11-17, see
   "Tools that fall back" below).
 - `get_journalctl_disk_usage` — the same (added 2026-11-22, see "Tools that fall back"
   below).
@@ -22,6 +22,8 @@ These tools run their command as root when the login user is not root:
 - `get_cron_jobs` — the same (added 2026-11-22, see "Tools that fall back" below).
 - `get_socket_summary`, `get_tcp_connections` — the same, for their `ss -tanp` /
   `netstat -tanp` part only (added 2026-11-25, see "Tools that fall back" below).
+- `get_open_files` — the same, as `get_process_info` (added 2026-11-30, see "Tools that
+  fall back" below).
 
 The helper `as_root` picks, on the remote host:
 
@@ -112,7 +114,7 @@ ss -tanp
 netstat -tanp
 ```
 
-`get_process_files` (added 2026-11-17) does the same. Any user can read `/proc/<pid>/exe`
+`get_process_executable_files` (added 2026-11-17) does the same. Any user can read `/proc/<pid>/exe`
 and `/proc/<pid>/maps` of their own processes; root can read everyone's. Only that
 loop is escalated, as `sh -c '<fixed script>'`. The second half of the tool, asking the
 package database who owns the files, runs as the login user: it needs no root. The
@@ -124,7 +126,7 @@ fallback line is:
 
 For the admin's rule this is the weak spot of the list: the command is `sh -c` with a
 long script as its argument, which a sudoers rule can only match in full (copy it from
-`PROCESS_FILES_PROC_SCRIPT` in `mcp_ssh.py`) and which changes if the script changes.
+`PROCESS_EXECUTABLE_FILES_PROC_SCRIPT` in `mcp_ssh.py`) and which changes if the script changes.
 Allowing plain `sh` would allow everything. A host that already gives the login user
 unrestricted `sudo -n` / `doas -n` (the usual cloud image setup) needs nothing.
 
@@ -141,6 +143,16 @@ The fallback line is:
 
 ```
 # not run as root (no sudo -n / doas -n access): open files and I/O of other users' processes are not readable
+```
+
+`get_open_files` (added 2026-11-30) does the same, with `as_root_script_cmd` (shared with
+`get_process_info`): `/proc/<pid>/fd` is readable only by the process's owner and root. The
+script is `sh -c '<OPEN_FILES_SCRIPT>' sh PID NAME PATH DELETED LINES`, so a sudoers rule
+has to match the script and allow any five arguments. Exit 3 ("no such process") is an
+answer, not a refusal. The fallback line is:
+
+```
+# not run as root (no sudo -n / doas -n access): only the login user's own processes are listed
 ```
 
 `get_journalctl_disk_usage` (added 2026-11-22) does the same. `journalctl --disk-usage`
@@ -190,7 +202,7 @@ what the login user can read, after:
 # not run as root (no sudo -n / doas -n access): only the cron files the login user can read are shown; user crontabs usually need root
 ```
 
-Like `get_process_files`, it escalates one fixed `sh -c '<script>'` (copy it from
+Like `get_process_executable_files`, it escalates one fixed `sh -c '<script>'` (copy it from
 `CRON_JOBS_SCRIPT` in `mcp_ssh.py` for a sudoers rule), because the files to read are
 only known after listing directories that need root. The cron daemon check before it
 reads `/proc/<pid>/comm` and runs as the login user.
@@ -205,7 +217,9 @@ reads other users' or system files as root should do the same. See
 ## Limits
 
 - Closed list. Only the tools above escalate, each with a fixed command built by the
-  tool. There is no general "run with sudo" switch.
+  tool. There is no general "run with sudo" switch. Custom tools with `as_root = true`
+  escalate too, with a command the operator wrote in a root-owned file
+  ([custom_tools.md](custom_tools.md), added 2026-11-29).
 - `-n` never waits for a password. The host admin decides what is allowed through the
   sudoers or doas rules; without a passwordless rule the tool fails at once with the
   sudo/doas error (`get_listening_sockets` runs unprivileged instead).

@@ -104,14 +104,16 @@ Three options were considered:
 | C. Return only the schedule and the program name | Nothing leaks | Too little to debug a failing job: the arguments are usually the point |
 
 A was chosen because it removes most of the risk at little cost to diagnostics. Its
-limit is stated wherever it is used: in the docstring of each tool, and in the `note`
-of every result. It must never be described as making output safe.
+limit is stated wherever it is used: in the man page of each tool that redacts (the shared
+text is in `man/README.md#redaction`), and in the `note` of every result. The tool's description says only
+that values that look like secrets are redacted. It must never be described as making output safe.
 
 What is caught (`SECRET_PATTERNS`, in this order): PEM private keys; `scheme://user:pw@host`
 and `scheme://:pw@host`; `Authorization:` headers and `Bearer` tokens; long options with a
 secret word, also after a prefix (`--password x`, `--db-password=x`, `--client-secret x`;
 not `--password-stdin` / `--password-file`, which take no secret); `mysql -pX`;
-`sshpass -p X`; `curl -u user:X`; names ending in `_KEY`, `_PWD` or `_PAT`
+`sshpass -p X`; `curl -u user:X`; passwords in SQL statements (since 2026-11-30, see
+below); names ending in `_KEY`, `_PWD` or `_PAT`
 (`STRIPE_KEY=`, `MYSQL_PWD=`, `GITHUB_PAT=`); names containing a secret word
 (`DB_PASSWORD=`, `password: x`, `"secret": "x"`); and, anywhere, tokens with a known
 prefix: `sk_live_` (Stripe), `ghp_` (GitHub), `xoxb-` (Slack), `AKIA` (AWS access key
@@ -120,8 +122,29 @@ realistic length after it (`ghp_short` is left alone).
 
 A value is quoted, or runs to the next whitespace, quote or `;` (a shell command separator,
 and the field separator of connection strings such as `Password=x;Database=app`), so the
-command or field after it stays visible. Mount options end values at a comma instead; see
+command or field after it stays visible. Between a name and its value there may be spaces
+and tabs only, never a newline (2026-11-29): before, an empty value at the end of a line
+took the start of the next line as its value, so `Master_SSL_Key:` with no key file hid
+`Seconds_Behind_Master:` in a MariaDB `SHOW REPLICA STATUS`, and `Environment=API_TOKEN=`
+hid the next line of a unit file. The cost: a YAML value on the line after its name
+(`password:` then an indented `s3cret`) is no longer caught; YAML writes it on the same line. Mount options end values at a comma instead; see
 [redact_mount_options.md](redact_mount_options.md).
+
+Passwords in SQL statements (2026-11-30): `PASSWORD 'x'` (PostgreSQL's `CREATE` / `ALTER
+ROLE`, user mappings), `IDENTIFIED [WITH <plugin>] BY 'x'` and `SET PASSWORD [FOR u] = 'x'`
+or `= PASSWORD('x')` (MySQL, MariaDB). Found while checking the DBA example tools: with a
+statement waiting on a lock, PostgreSQL's `pg_stat_activity` and MariaDB's processlist
+showed the password in plain text (MySQL 8 shows `IDENTIFIED BY <secret>` itself), and
+PostgreSQL writes a failed statement to its log, so the journal tools showed it too. The
+value is an SQL string literal: `'...'` (with `''` or `\'` inside), `E'...'` and
+`$tag$...$tag$` (PostgreSQL), `"..."` (MySQL); one cut off before its closing quote (a
+query shown as its first 200 characters) ends at the end of the line. These rules run
+before the `name=value` ones, which would otherwise take `PASSWORD(` in
+`SET PASSWORD = PASSWORD('x')` for the value and leave the literal. Not caught: a keyword
+and its literal on two lines (psql also wraps a long query with `+` at the line ends),
+a comment between them, `IDENTIFIED WITH <plugin> AS '<hash>'` (a hash, not the password),
+and MariaDB's `IDENTIFIED VIA <plugin> USING ...`. Hidden as well: any quoted string right
+after the word `PASSWORD`, secret or not.
 
 `_KEY` names that are not secrets are excluded by name: `PUBLIC_KEY`, `PRIMARY_KEY`,
 `FOREIGN_KEY`, `UNIQUE_KEY`, `SORT_KEY`, `PARTITION_KEY`, `ROUTING_KEY`, `CACHE_KEY`,
@@ -137,7 +160,8 @@ secrets in positional arguments (`app connect s3cret`), free text without `=` or
 variables whose names do not contain a secret word or suffix (`APP_PASS=`, `PASS=`: a
 bare `pass` is not a keyword, as it would also match `BYPASS`, `PASSTHROUGH`; `db_pass`
 is the one exception), token formats not in the prefix list, base64 blobs without a key
-name, and anything split across lines except PEM private keys.
+name, and anything split across lines except PEM private keys (a value on the line after
+its name included).
 
 ## Where it runs
 
@@ -160,7 +184,7 @@ reach neither the model nor the client. The server does not log command output.
   by two patterns is counted once and redacting twice changes nothing.
 - Each new pattern gets a positive and a negative case in `tests/test_redact.py`.
 - A new tool opts in by returning `redact_secrets_in_result(run_ssh_command(...))` (with
-  its rule set when it has one), saying so in its docstring, and being added to
+  its rule set when it has one), saying so in its description and man page, and being added to
   `REDACTING_TOOLS` in `tests/test_redact.py`, which fails until it is (a tool that
   redacts only with a parameter, as `get_lockfiles`, gets a test of its own instead). A tool that is a
   `get_host_overview` section also goes into `HOST_OVERVIEW_REDACTED_TOOLS`, with the

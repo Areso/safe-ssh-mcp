@@ -1,0 +1,89 @@
+# Example custom tools: PostgreSQL diagnostics for a DBA.
+#
+# To use it, copy it into /etc/safe-ssh-mcp/tools.d/ as root, so that only root can change it:
+#     sudo install -d -m 755 /etc/safe-ssh-mcp/tools.d
+#     sudo install -m 644 examples/tools.d/postgres.toml /etc/safe-ssh-mcp/tools.d/
+# and restart the MCP client. The tools show up as custom_pg_activity, ... .
+# See "Custom tools" in README.md for the format.
+#
+# Every query runs as the postgres OS user (peer authentication over the local socket), in
+# read-only transactions (default_transaction_read_only=on). lock_timeout=5s: a query that
+# has to wait for a lock (pg_total_relation_size during an ALTER TABLE, say) fails after 5 s
+# with "canceling statement due to lock timeout" instead of hanging until the tool's timeout,
+# which matters most during a lock incident. PGCONNECT_TIMEOUT=5: a server that does not
+# accept connections fails after 5 s too. runuser is part of util-linux (Debian, Ubuntu,
+# Fedora, RHEL); on Alpine install util-linux-login.
+
+[[tool]]
+name = "pg_ping"
+description = "Checks that PostgreSQL answers a query (select 1; PostgreSQL has no dual table)."
+as_root = true
+command = '''$AS_ROOT runuser -u postgres -- env PGOPTIONS='-c default_transaction_read_only=on -c lock_timeout=5s' PGCONNECT_TIMEOUT=5 psql -X -P pager=off -c "select 1 as ok"'''
+
+[[tool]]
+name = "pg_role"
+description = """Whether this PostgreSQL server is a reader (a standby in recovery) or a writer \
+(the primary). On a standby also the last WAL position replayed and replay_delay, the time \
+since the last replayed transaction was committed on the primary: it keeps growing while the \
+primary has no new transactions, so on its own it is not replication lag (both are empty on a \
+primary). Standbys connected to a primary and their lag: custom_pg_replication."""
+as_root = true
+command = '''$AS_ROOT runuser -u postgres -- env PGOPTIONS='-c default_transaction_read_only=on -c lock_timeout=5s' PGCONNECT_TIMEOUT=5 psql -X -P pager=off -c "select case when pg_is_in_recovery() then 'reader' else 'writer' end as role, pg_is_in_recovery() as in_recovery, pg_last_wal_replay_lsn() as replay_lsn, now() - pg_last_xact_replay_timestamp() as replay_delay"'''
+
+[[tool]]
+name = "pg_connections"
+description = """PostgreSQL connections by state (active, idle, idle in transaction; background \
+for server processes) against max_connections."""
+as_root = true
+command = '''$AS_ROOT runuser -u postgres -- env PGOPTIONS='-c default_transaction_read_only=on -c lock_timeout=5s' PGCONNECT_TIMEOUT=5 psql -X -P pager=off -c "select coalesce(state, 'background') as state, count(*) as connections from pg_stat_activity group by 1 order by 2 desc" -c "show max_connections"'''
+
+[[tool]]
+name = "pg_db_sizes"
+description = "Size of each PostgreSQL database, largest first."
+as_root = true
+command = '''$AS_ROOT runuser -u postgres -- env PGOPTIONS='-c default_transaction_read_only=on -c lock_timeout=5s' PGCONNECT_TIMEOUT=5 psql -X -P pager=off -c "select datname as database, pg_size_pretty(pg_database_size(datname)) as size from pg_database where datallowconn order by pg_database_size(datname) desc"'''
+
+[[tool]]
+name = "pg_activity"
+description = """PostgreSQL sessions that are not idle (pg_stat_activity): pid, user, database, \
+state, wait event, how long the current query has run and its first 200 characters."""
+as_root = true
+command = '''$AS_ROOT runuser -u postgres -- env PGOPTIONS='-c default_transaction_read_only=on -c lock_timeout=5s' PGCONNECT_TIMEOUT=5 psql -X -P pager=off -c "select pid, usename, datname, state, wait_event_type, wait_event, now() - query_start as running_for, left(query, 200) as query from pg_stat_activity where state <> 'idle' and pid <> pg_backend_pid() order by query_start"'''
+
+[[tool]]
+name = "pg_blocked"
+description = """PostgreSQL sessions waiting for a lock, with the pids of the sessions that \
+block them (pg_blocking_pids), how long they have waited and their query."""
+as_root = true
+command = '''$AS_ROOT runuser -u postgres -- env PGOPTIONS='-c default_transaction_read_only=on -c lock_timeout=5s' PGCONNECT_TIMEOUT=5 psql -X -P pager=off -c "select pid, pg_blocking_pids(pid) as blocked_by, usename, datname, wait_event_type, wait_event, now() - query_start as waiting_for, left(query, 200) as query from pg_stat_activity where cardinality(pg_blocking_pids(pid)) > 0 order by query_start"'''
+
+[[tool]]
+name = "pg_replication"
+description = """PostgreSQL replication from this server (pg_stat_replication): each standby, \
+its state, sync state and write / flush / replay lag. No rows: no standby is connected."""
+as_root = true
+command = '''$AS_ROOT runuser -u postgres -- env PGOPTIONS='-c default_transaction_read_only=on -c lock_timeout=5s' PGCONNECT_TIMEOUT=5 psql -X -P pager=off -c "select application_name, client_addr, state, sync_state, write_lag, flush_lag, replay_lag from pg_stat_replication"'''
+
+[[tool]]
+name = "pg_largest_tables"
+description = "The largest tables and materialized views of one PostgreSQL database."
+as_root = true
+command = '''$AS_ROOT runuser -u postgres -- env PGOPTIONS='-c default_transaction_read_only=on -c lock_timeout=5s' PGCONNECT_TIMEOUT=5 psql -X -P pager=off -d {{db}} -c "select n.nspname as schema, c.relname as relation, pg_size_pretty({{size}}(c.oid)) as size from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.relkind in ('r', 'm') and n.nspname not in ('pg_catalog', 'information_schema') order by {{size}}(c.oid) desc limit {{limit}}"'''
+
+[tool.params.db]
+type = "name"
+description = "the database to look in"
+max_len = 63
+
+[tool.params.size]
+type = "enum"
+description = "what to measure: the table with its indexes and TOAST data, the table only, or its indexes only"
+values = ["pg_total_relation_size", "pg_table_size", "pg_indexes_size"]
+default = "pg_total_relation_size"
+
+[tool.params.limit]
+type = "int"
+description = "how many relations to show"
+min = 1
+max = 200
+default = 20

@@ -213,3 +213,23 @@ def test_setup_logger_survives_unwritable_path(fresh_logger, tmp_path, capsys):
     captured = capsys.readouterr()
     assert captured.out == ""
     assert captured.err.count("cannot write the log file") == 1
+
+
+def test_setup_logger_twice_keeps_the_first_setup(fresh_logger, tmp_path):
+    first = mcp_ssh.setup_logger(path=str(tmp_path / "x.log"))
+    second = mcp_ssh.setup_logger(path=str(tmp_path / "y.log"), level=logging.DEBUG)
+    ours = [h for h in second.handlers if h.get_name() == mcp_ssh.LOG_HANDLER_NAME]
+    assert second is first
+    assert len(ours) == 1
+    assert ours[0].baseFilename == str(tmp_path / "x.log")
+    assert second.level == logging.INFO
+    assert not (tmp_path / "y.log").exists()
+
+
+def test_setup_logger_is_not_stopped_by_a_foreign_handler(fresh_logger, tmp_path):
+    """Someone else's handler on the logger (pytest 9 attaches its capture handlers to every
+    non-propagating logger) does not mean it is set up."""
+    fresh_logger.addHandler(logging.NullHandler())
+    target = tmp_path / "x.log"
+    mcp_ssh.setup_logger(path=str(target)).info("hello")
+    assert "hello" in target.read_text()

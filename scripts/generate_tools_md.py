@@ -87,9 +87,8 @@ def build_markdown(tools: List[Any]) -> str:
     ]
 
     for tool in tools:
-        summary = (tool.description or "").strip().splitlines()
-        summary = summary[0] if summary else ""
-        lines.append(f"- [`{tool.name}`](#{tool.name.replace('_', '-')}) - {summary}")
+        summary = " ".join((tool.description or "").split())
+        lines.append(f"- [`{tool.name}`](man/{tool.name}.md) - {summary}")
     lines.append("")
 
     return "\n".join(lines).rstrip() + "\n"

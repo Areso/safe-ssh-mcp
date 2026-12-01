@@ -1,0 +1,62 @@
+# Example custom tools: MySQL / MariaDB diagnostics for a DBA. Fixed queries only.
+#
+# To use it, copy it into /etc/safe-ssh-mcp/tools.d/ as root, so that only root can change it:
+#     sudo install -d -m 755 /etc/safe-ssh-mcp/tools.d
+#     sudo install -m 644 examples/tools.d/mysql.toml /etc/safe-ssh-mcp/tools.d/
+# and restart the MCP client. The tools show up as custom_mysql_ping, ... .
+# See "Custom tools" in README.md for the format.
+#
+# The client runs as root on the host ($AS_ROOT): on Debian and Ubuntu, root logs in to
+# MySQL / MariaDB through the unix socket without a password. Elsewhere, give root a
+# [client] section in /root/.my.cnf (mode 600), ideally for an account with only the
+# PROCESS and REPLICATION CLIENT privileges. Each session is read-only
+# (SET SESSION TRANSACTION READ ONLY). The client is `mariadb` where it exists (MariaDB 11
+# deprecates the name `mysql`), else `mysql`.
+
+[[tool]]
+name = "mysql_ping"
+description = "Checks that MySQL / MariaDB answers a query (select 1 from dual)."
+as_root = true
+command = '''$AS_ROOT "$(command -v mariadb || echo mysql)" --connect-timeout=5 --init-command="SET SESSION TRANSACTION READ ONLY" --table -e "select 1 as ok from dual"'''
+
+[[tool]]
+name = "mysql_role"
+description = """Whether this MySQL / MariaDB server is a reader or a writer: reader when the \
+global read_only is on (replicas are usually run that way), writer otherwise. Also shows \
+hostname and server_id. Whether replication is configured: custom_mysql_replica_status."""
+as_root = true
+command = '''$AS_ROOT "$(command -v mariadb || echo mysql)" --connect-timeout=5 --init-command="SET SESSION TRANSACTION READ ONLY" --table -e "select case when @@global.read_only then 'reader' else 'writer' end as role, @@global.read_only as read_only, @@hostname as hostname, @@server_id as server_id"'''
+
+[[tool]]
+name = "mysql_replica_status"
+description = """Replication status of this MySQL / MariaDB server as a replica (SHOW REPLICA \
+STATUS, or SHOW SLAVE STATUS on older versions): source host, IO / SQL thread state, \
+Seconds_Behind_Source (Seconds_Behind_Master on MariaDB and on MySQL before 8.0.22), last \
+errors. Empty output: this server is not a replica."""
+as_root = true
+command = '''$AS_ROOT "$(command -v mariadb || echo mysql)" --connect-timeout=5 --init-command="SET SESSION TRANSACTION READ ONLY" --vertical -e "SHOW REPLICA STATUS" 2>/dev/null || $AS_ROOT "$(command -v mariadb || echo mysql)" --connect-timeout=5 --init-command="SET SESSION TRANSACTION READ ONLY" --vertical -e "SHOW SLAVE STATUS"'''
+
+[[tool]]
+name = "mysql_status"
+description = """MySQL / MariaDB version, uptime and load counters: Uptime, Threads_connected, \
+Threads_running, Max_used_connections against max_connections, Questions, Slow_queries, \
+Aborted_connects."""
+as_root = true
+command = '''$AS_ROOT "$(command -v mariadb || echo mysql)" --connect-timeout=5 --init-command="SET SESSION TRANSACTION READ ONLY" --table -e "select version() as version, @@version_comment as build; show global status where Variable_name in ('Uptime', 'Threads_connected', 'Threads_running', 'Max_used_connections', 'Questions', 'Slow_queries', 'Aborted_connects'); show global variables like 'max_connections'"'''
+
+[[tool]]
+name = "mysql_processlist"
+description = """MySQL / MariaDB sessions that are not sleeping (information_schema.processlist), \
+longest-running first: id, user, client host, database, command, seconds, state and the \
+first 200 characters of the query."""
+as_root = true
+command = '''$AS_ROOT "$(command -v mariadb || echo mysql)" --connect-timeout=5 --init-command="SET SESSION TRANSACTION READ ONLY" --table -e "select id, user, host, db, command, time as seconds, state, left(info, 200) as query from information_schema.processlist where command <> 'Sleep' and id <> connection_id() order by time desc"'''
+
+[[tool]]
+name = "mysql_db_sizes"
+description = """Size of each MySQL / MariaDB database (data + indexes, from \
+information_schema.tables), largest first. On MySQL 8 these sizes can be up to a day old: \
+it caches them for information_schema_stats_expiry seconds (86400 by default). MariaDB has \
+no such cache."""
+as_root = true
+command = '''$AS_ROOT "$(command -v mariadb || echo mysql)" --connect-timeout=5 --init-command="SET SESSION TRANSACTION READ ONLY" --table -e "select table_schema as db, round(sum(data_length + index_length) / 1024 / 1024, 1) as size_mb, count(*) as tables from information_schema.tables group by table_schema order by size_mb desc"'''

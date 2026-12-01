@@ -22,7 +22,7 @@ systemd unit or container), the count of open file descriptors, `limits`, `oom_s
   only inside (`process_name_error`). Both reach the fixed script as its arguments `$1` / `$2`,
   shell-quoted, never as part of the code.
 - **Root:** the script runs through `sudo -n` / `doas -n` first; if that is refused it runs as
-  the login user after a `# not run as root` line (as `get_process_files`). "No such process"
+  the login user after a `# not run as root` line (as `get_process_executable_files`). "No such process"
   and "PID has another name" exit 3, which counts as an answer of the root run, not as a
   refusal, so they do not trigger the plain re-run.
 

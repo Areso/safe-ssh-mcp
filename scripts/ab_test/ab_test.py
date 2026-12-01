@@ -55,13 +55,23 @@ VARIANTS = {
                          {"binary": "/usr/bin/ls"}, {"binary": "a b"}],
     "check_http": [{"scheme": "http", "target_port": None, "path": "/healthz"},
                    {"target_host": "2001:db8::1", "target_port": 8443, "path": "/api/v1/status"},
-                   {"path": "/a?b=1"}, {"path": "/../etc"}, {"scheme": "file"}, {"target_port": 0}],
+                   {"path": "/a?b=1"}, {"path": "/../etc"}, {"scheme": "file"}, {"target_port": 0},
+                   {"scheme": "HTTP"}],
+    "get_coredumps": [{"command": "info"}, {"command": "INFO", "pid": 1234}, {"command": "List"},
+                      {"command": "debug"}],
+    "get_dns_lookup": [{"use_dig": True, "record_type": "mx"}, {"use_dig": True, "record_type": " Txt "},
+                       {"use_dig": True, "record_type": "ANY"}],
     "get_socket_summary": [{"top": 1}, {"top": 200}, {"top": 0}],
     "get_tcp_connections": [{"state": "established"}, {"state": "time-wait", "tcp_port": 80, "lines": 5},
-                            {"tcp_port": 22}, {"state": "ALL"}, {"state": "bad"}, {"lines": 0}],
+                            {"tcp_port": 22}, {"state": "ALL"}, {"state": "bad"}, {"lines": 0},
+                            {"state": "CLOSE-WAIT"}],
     # REQUIRED gives it name="web-1"; name=None for a call by pid only
     "get_process_info": [{"pid": 1, "name": None}, {"name": "sshd"}, {"pid": 1, "name": "systemd"},
                          {"name": "Web Content"}],
+    # REQUIRED gives it name="web-1" too
+    "get_open_files": [{"name": None}, {"name": None, "deleted_only": True}, {"name": None, "pid": 1},
+                       {"name": "sshd", "lines": 5}, {"name": None, "path": "/var/log/"},
+                       {"name": None, "path": "var/log"}, {"name": None, "pid": 0}, {"name": None, "lines": 0}],
 }
 # (name, command, timeout_s, expect_timeout); {n} is a sleep length unique to the run.
 # expect_timeout "rejected": the timeout is out of bounds, so nothing may run on the host

@@ -13,7 +13,9 @@ never as code.
 
 - **Closed lists over patterns.** Where the set of values is small (`scheme`, `record_type`,
   `state`, `resource_type`, `command`), the value must be in a list, and the list's own
-  spelling is what goes into the command.
+  spelling is what goes into the command. `scheme`, `record_type`, `state` and `command` are
+  also enums in the tool schema, in any case (2026-11-30,
+  [case_insensitive_enums.md](case_insensitive_enums.md)).
 - **Patterns are full matches** (`re.fullmatch`) with a length limit, and start with a letter
   or digit (or `/` for paths), so a value can never be read as an option (`-rf`, `--help`).
 - **Numbers are `int`, not `bool`**: `isinstance(x, bool)` is excluded everywhere, since
@@ -46,10 +48,11 @@ A `*_error` function is never named `is_valid_*`: it returns `None` for a valid 
 non-empty string for an invalid one, so `if is_valid_x(value):` would read the wrong way
 round.
 
-The SSH connection arguments (`host`, `user`, `port`, `password`, `key_path`,
-`accept_new_hostkey`) go to paramiko, not to a shell, and are not checked here. `timeout`
-is the exception: it reaches the remote `timeout` wrapper, so `run_ssh_command` checks it for
-every tool (`is_valid_timeout`, 1-360).
+The SSH connection arguments (`host`, `user`, `port`, `key_path`, `accept_new_hostkey`) go
+to paramiko, not to a shell, and are not checked here. Two exceptions, checked in
+`run_ssh_command` for every tool: `timeout` reaches the remote `timeout` wrapper
+(`is_valid_timeout`, 1-360), and `password_env` must be an environment variable name that starts
+with `SAFE_SSH_PWD` (`PASSWORD_ENV_NAME_PATTERN`; see [password_env.md](password_env.md)).
 
 ## Validators
 
@@ -76,7 +79,8 @@ As of 2026-11-28, all in `mcp_ssh.py`.
 | `systemd_unit_name_error` | letters, digits, `. - _ @ :`, starts alphanumeric, at most 255; `what` names the argument in the message (`daemon` by default, `service`) | `SYSTEMD_UNIT_NAME_PATTERN`, `SYSTEMD_UNIT_NAME_MAX`, `SYSTEMD_UNIT_NAME_RULES` |
 | `binary_name_error` | letters, digits, `. _ + -`, starts alphanumeric, at most 255, no `/` (a program name, not a path) | `BINARY_NAME_PATTERN`, `BINARY_NAME_MAX`, `BINARY_NAME_RULES` |
 | `process_name_error` | at most 15 of letters, digits, `. _ @ : + / ( ) -`, spaces only inside | `PROCESS_NAME_CHARS`, `PROCESS_NAME_PATTERN`, `PROCESS_NAME_MAX`, `PROCESS_NAME_RULES` |
-| `is_valid_coredump_command` | `list`, `info` | `COREDUMP_COMMANDS` |
+| `is_valid_coredump_command` | `list`, `info` (`get_coredumps` lower-cases first) | `COREDUMP_COMMANDS`, from `CoredumpCommand` |
+| `lowercase_enum_value` | a string lower-cased, anything else unchanged: the normalization of a lower-case enum parameter, run before its check (and by FastMCP, see [case_insensitive_enums.md](case_insensitive_enums.md)) | `HttpScheme`, `CoredumpCommand`, `TcpState` |
 | `FORBIDDEN_CHARS` (a pattern, used with `re.search`) | rejects any of `` \|&;<>()$`{} `` | (itself) |
 | `sampling_error` | `samples` 1-30, `interval` 1-10, and `samples x interval` + margin within `timeout` | `SAMPLES_MAX`, `INTERVAL_MAX`, `SAMPLING_TIMEOUT_MARGIN_S` |
 
@@ -90,14 +94,14 @@ check.
 | network | `check_tcp_connect` | `target_host` | `is_valid_ip_address` or `is_valid_hostname` |
 | | | `target_port` | `is_valid_tcp_port` |
 | network | `check_http` | `target_host` | `is_valid_ip_address` or `is_valid_hostname` |
-| | | `scheme` | closed list `HTTP_SCHEMES` (inline) |
+| | | `scheme` | closed list `HTTP_SCHEMES`, after `lowercase_enum_value` (inline) |
 | | | `target_port` | `is_valid_tcp_port` (or None) |
 | | | `path` | `is_valid_http_path` |
 | network | `get_dns_lookup` | `name` | `is_valid_ip_address` or `is_valid_hostname` |
 | | | `record_type` | `normalize_dns_record_type` |
 | | | `server` | `is_valid_ip_address` or `is_valid_hostname` (or None) |
 | | | `use_dig` | bool (inline) |
-| network | `get_tcp_connections` | `state` | closed list `TCP_STATES`, or `all` (inline) |
+| network | `get_tcp_connections` | `state` | closed list `TCP_STATES`, or `all`, any case (inline) |
 | | | `tcp_port` | `is_valid_tcp_port` (or None) |
 | | | `lines` | `is_valid_lines` |
 | network | `get_socket_summary` | `top` | int 1-200, `SOCKET_SUMMARY_TOP_MAX` (inline) |
@@ -111,13 +115,18 @@ check.
 | logs | `get_dmesg` | `since` | `normalize_since` |
 | logins | `get_last_logins`, `get_failed_logins` | `lines` | `is_valid_lines` (in `_run_login_history`) |
 | | | `since` | `normalize_since` (in `_run_login_history`) |
-| crashes | `get_coredumps` | `command` | `is_valid_coredump_command` |
+| crashes | `get_coredumps` | `command` | `is_valid_coredump_command`, after `lowercase_enum_value` |
 | | | `pid` | `is_valid_pid` (or None) |
 | | | `lines` | `is_valid_lines` |
 | | | `since` | `normalize_since` |
 | systemd | `get_systemd_status`, `get_systemd_unit_definition` | `daemon` | `systemd_unit_name_error` |
 | processes | `get_process_info` | `pid` | `is_valid_pid` (or None) |
 | | | `name` | `process_name_error` (or None) |
+| processes | `get_open_files` | `pid` | `is_valid_pid` (or None) |
+| | | `name` | `process_name_error` (or None) |
+| | | `path` | string, absolute after `posixpath.normpath`, no `FORBIDDEN_CHARS` (inline; or None) |
+| | | `deleted_only` | bool (inline) |
+| | | `lines` | `is_valid_lines` |
 | CPU, disk | `get_iostat`, `get_mpstat` | `samples`, `interval` | `sampling_error` |
 | CPU | `get_cpu_info` | `include_flags` | bool (inline) |
 | docker | `get_docker_logs` | `container` | `is_valid_container_ref` |

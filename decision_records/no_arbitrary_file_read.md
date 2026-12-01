@@ -52,9 +52,10 @@ Counters and kernel state, no user data. Not redacted.
 | `/proc/stat`, `/proc/uptime`, `/proc/diskstats`, `ls /sys/block` | `get_iostat`, `get_mpstat` (only without sysstat) |
 | `/proc/mounts`, `/proc/swaps` | `get_mounts` (without findmnt), `get_mount_problems`, `get_lsblk` (without lsblk), `get_cron_jobs` / `get_crontab_tasks` (hidepid check) |
 | `/proc/sys/kernel/hostname` | `get_hostname` (when `uname -n` fails) |
-| `/proc/<pid>/comm` | `get_cron_jobs`, `get_crontab_tasks` (is a cron daemon running), `get_process_files` |
-| `/proc/<pid>/maps`, `readlink /proc/<pid>/exe` | `get_process_files`: only the paths of mapped executable files, not memory |
+| `/proc/<pid>/comm` | `get_cron_jobs`, `get_crontab_tasks` (is a cron daemon running), `get_process_executable_files` |
+| `/proc/<pid>/maps`, `readlink /proc/<pid>/exe` | `get_process_executable_files`: only the paths of mapped executable files, not memory |
 | `/proc/<pid>/comm`, `status` (selected fields), `cgroup`, `limits`, `oom_score`, `oom_score_adj`, `io`; `ls -A /proc/<pid>/fd` (counted) | `get_process_info`: one process, PID validated; not `environ`, not the fd targets ([get_process_info.md](get_process_info.md)) |
+| `ls -l /proc/<pid>/fd/` (the targets), `stat -L` of them (size, blocks, device, inode), `/proc/<pid>/comm`, `/proc/self/mountinfo` | `get_open_files`: the names and sizes of open files, never their contents ([get_open_files.md](get_open_files.md)) |
 
 ### 2. Fixed system files
 
@@ -67,7 +68,7 @@ Counters and kernel state, no user data. Not redacted.
 | `/etc/crontab`, `/etc/anacrontab`, `/etc/cron.d/*`, `/var/spool/cron/crontabs/*`, `/var/spool/cron/*`, `/etc/crontabs/*` | `get_cron_jobs` | non-comment lines, at most 200 per file; as root when `sudo -n` / `doas -n` allows. Run-parts directories (`/etc/cron.{hourly,...}`, `/etc/periodic/*`): script names only | yes |
 | the login user's crontab (`crontab -l`) | `get_crontab_tasks` | whole crontab | yes |
 | `/etc/apache2/mods-enabled/*.load`, `/etc/apache2/httpd.conf`, `/etc/apache2/conf.d/*.conf`, `/etc/httpd/conf/httpd.conf`, `/etc/httpd/conf.modules.d/*.conf` | `get_php_info` | only `LoadModule php..._module` lines | no |
-| `/lib/apk/db/installed` (Alpine package DB) | `get_installed_packages`, `get_process_files` | package name, version, arch, origin; file-to-package owners | no |
+| `/lib/apk/db/installed` (Alpine package DB) | `get_installed_packages`, `get_process_executable_files` | package name, version, arch, origin; file-to-package owners | no |
 
 ### 3. Files read by a program, not by the tool
 
@@ -90,7 +91,7 @@ The program reads its own files; the tool returns what the program prints.
 | `kubectl describe` | object spec and status | `get_kubectl_describe` | one object | yes: every literal env value, then `SECRET_PATTERNS` ([get_kubectl_describe_pod.md](get_kubectl_describe_pod.md)) |
 | `kubectl get events` | event messages | `get_kubectl_events` | `lines` | yes |
 | `coredumpctl list` | core dump metadata | `get_coredumps` | `lines` | no |
-| `dpkg-query`, `rpm` | package databases | `get_installed_packages`, `get_libc_version`, `get_process_files` | - | no |
+| `dpkg-query`, `rpm` | package databases | `get_installed_packages`, `get_libc_version`, `get_process_executable_files` | - | no |
 | `findmnt --verify` | `/etc/fstab` | `get_mount_problems` | - | yes |
 
 ### 4. Caller-chosen directories, fixed file names: `get_lockfiles(include_contents=True)`
@@ -122,6 +123,10 @@ contents ([redact_lockfiles.md](redact_lockfiles.md)), container logs (`get_cric
 
 - `get_failed_logins` (`lastb`) shows the user names of failed logins, and people
   sometimes type a password into the user name prompt.
+- Custom tools ([custom_tools.md](custom_tools.md), added 2026-11-29): a `custom_*` tool
+  can read any file its command names. That is the operator choosing what to expose, in a
+  file only root can change, not the caller choosing a file; a `name` parameter cannot hold
+  a `/`, so the caller cannot pick a path outside what the command allows.
 
 ## Adding a tool that reads a file
 

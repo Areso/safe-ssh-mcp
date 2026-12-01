@@ -7,6 +7,112 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > **Pre-1.0 note:** While the version is `0.x`, the tool surface (tool names and
 > parameters) is still considered unstable and may change between minor releases.
+## 0.4.0 - 2026-12-01
+### Added
+- Custom tools: TOML files in `/etc/safe-ssh-mcp/tools.d/` add `custom_<name>` tools at
+  startup: an operator-written command with `{{...}}` parameters of type `int`, `enum` or
+  `name` (validated, then shell-quoted), optional `$AS_ROOT`, redaction on by default. A
+  file is loaded only if root alone can change it and every directory above it (checked
+  like OpenSSH `StrictModes`), so an agent working as the user cannot add tools by writing a
+  file. Examples: `examples/tools.d/postgres.toml`, `examples/tools.d/mysql.toml`. See
+  [decision_records/custom_tools.md](decision_records/custom_tools.md).
+- `get_open_files(pid=None, name=None, path=None, deleted_only=False, lines=200)`: the files
+  processes have open, like `lsof` (from `/proc/<pid>/fd`, so it needs no lsof): PID,
+  command, fd, mode, size, size on disk, path. `deleted_only=True` answers "the disk is full
+  but `du` finds nothing": deleted files still held open, largest first, totalled per
+  filesystem (each file once). `path` finds who holds files under a directory or mount
+  point. Names and sizes only, never contents; nothing is truncated or closed. See
+  [decision_records/get_open_files.md](decision_records/get_open_files.md).
+- `safe-ssh-mcp --help` shows the version, the config file, custom tools directory and log
+  file this install uses (and whether they exist), the environment variables the server
+  reads (`SAFE_SSH_PWD*`, `SSH_KEY_PASSPHRASE`, `SAFE_SSH_MCP_LOG_FILE` / `_LEVEL`), and the
+  docs. An install from PyPI has only `mcp_ssh.py`, so this is where to find them.
+- Server instructions, which the client gives the model once per session (Claude Code puts
+  them into the system prompt): built-in tools are read-only and `custom_*` tools are the
+  operator's commands from `/etc/safe-ssh-mcp/tools.d` (owned by root, dirs 755, files
+  644); each tool's man page is the resource `man://<tool>` or
+  `https://raw.githubusercontent.com/Areso/safe-ssh-mcp/master/man/<tool>.md`;
+  `password_env` is the name of a variable, never the password.
+- The man pages are MCP resources: `man://<tool>` for each built-in tool and `man://README`
+  for what all tools share (`text/markdown`). They ship in the wheel and the sdist
+  (installed as `<prefix>/share/safe-ssh-mcp/man`), so a client reads the manual of the
+  installed version, offline; `--help` shows where they are. `safe-ssh-mcp --man TOOL`
+  prints one (through `$PAGER` on a terminal), `--man` alone lists them; the pages are
+  markdown, so the `man` command does not find them.
+- MCP prompts, investigations the user starts (Claude Code: `/mcp__<server>__<prompt>`):
+  `triage_host`, `disk_full`, `service_down`, `slow_host`, `login_audit` and
+  `network_check`. Each names the tools to call, in order, and what to report, and asks for
+  any fix as a command for the user to run. Arguments: `host`, `user`, what the
+  investigation needs, and an optional `key_path`. If a call fails to connect, the prompt
+  asks to report the error and stop.
+- Every built-in tool carries the MCP annotation `readOnlyHint: true` in the tool list, so
+  a client can tell that it does not change the host. Custom tools do not: their commands
+  are the operator's and may write.
+
+### Changed
+- `check_http(scheme)`, `get_coredumps(command)`, `get_dns_lookup(record_type)` and
+  `get_tcp_connections(state)` are enums in the tool schema (e.g. `"enum": ["http",
+  "https"]`), not plain strings: a client sees the allowed values when it lists the tools.
+  Any case works (`"HTTPS"`, `"INFO"`, `"mx"`, `"ESTABLISHED"`), through MCP and in a
+  direct call; `scheme` and `command` were case-sensitive before. A value outside the list
+  is now rejected by the schema (an MCP error: `Input should be 'http' or 'https'`) instead
+  of by the tool (`ok: false`); the tools still check it for direct calls. `pydantic` is
+  now a direct dependency (`>=2.11.7,<3`; FastMCP already required it). See
+  [decision_records/case_insensitive_enums.md](decision_records/case_insensitive_enums.md).
+- Tool descriptions are short: what the tool does and when to use it, at most 300
+  characters (7 KB for all 72 tools, was 46 KB), as the client sends them to the model with
+  every tool list. The details (output format, fallbacks, limits) moved to `man/<tool>.md`;
+  `tools.md` links each tool to its page.
+- Renamed `get_process_files` to `get_process_executable_files`: it lists the files a
+  process runs as code (its executable and shared libraries), not the files it has open,
+  and the old name suggested the latter. Same parameters. Update client configs that name
+  the tool (allow lists, permission rules, prompts).
+
+### Fixed
+- Redaction over-reached across a line break: a name with an empty value at the end of a
+  line (`Master_SSL_Key:`, `Environment=API_TOKEN=`) took the start of the next line as its
+  value and hid it (`Seconds_Behind_Master: 0` in `SHOW REPLICA STATUS`). A name and its
+  value are now separated by spaces and tabs only. See
+  [decision_records/redact_secrets.md](decision_records/redact_secrets.md).
+- Redaction missed passwords in SQL statements: `PASSWORD 'x'` (PostgreSQL roles),
+  `IDENTIFIED [WITH <plugin>] BY 'x'` and `SET PASSWORD [FOR u] = 'x'` / `PASSWORD('x')`
+  (MySQL, MariaDB). PostgreSQL's `pg_stat_activity` and MariaDB's processlist show them in
+  plain text (`custom_pg_activity`, `custom_pg_blocked`, `custom_mysql_processlist` of the
+  examples), and PostgreSQL logs a failed statement, so the journal tools showed it too.
+  Now caught by `SECRET_PATTERNS`, with SQL quoting (`''`, `E'...'`, `$$...$$`) and a
+  statement cut off before its closing quote. See
+  [decision_records/redact_secrets.md](decision_records/redact_secrets.md).
+- `get_process_executable_files` promised to find processes that still run a binary or library
+  replaced by an upgrade, but it dropped the kernel's ` (deleted)` mark, the only sign of
+  one. Such files now end in a `deleted` column (`F <file> deleted`, and on the `P` line for
+  the executable); the path stays clean for the package lookup. The description now says
+  that only executable mappings are listed, not open files such as logs. The `/proc`
+  script it runs through `sudo -n` / `doas -n` changed: a sudoers or doas rule that allows
+  exactly that script ([decision_records/as_root.md](decision_records/as_root.md)) must be
+  copied again from `PROCESS_EXECUTABLE_FILES_PROC_SCRIPT`.
+
+### Security
+- **Breaking:** tools take `password_env`, the name of an environment variable of the server
+  that holds the SSH password, instead of `password`. The name must start with
+  `SAFE_SSH_PWD` (`SAFE_SSH_PWD`, `SAFE_SSH_PWD_PROD`, ...), so the agent cannot send another
+  secret of the server's environment as a password. A password the model passes ends up in
+  its context, the provider's logs and the client's transcript; a variable name does not.
+  The password is sent only to a host whose key is already in `known_hosts`: `password_env`
+  with `accept_new_hostkey=True` is refused, and no setting changes that. On by default;
+  `allow_password_env=false` in `mcp_config.ini` turns it off. A client that still passes
+  `password` gets a validation error. See
+  [decision_records/password_env.md](decision_records/password_env.md).
+- Require `fastmcp>=3.4.11` (was `>=3.2.0`): FastMCP 3.0.0–3.4.9 have
+  GHSA-7xgj-8392-5q4r (component authorization skipped after a transform). safe-ssh-mcp
+  uses neither, so it was not affected, but an existing install no longer stays on a
+  flagged version. `uv.lock` upgraded too (starlette 0.52.1 → 1.10.0 fixes five advisories
+  that apply to the HTTP transports only).
+- `dev` extra: `pytest>=9.0.3,<10` (was `>=8.0,<9`): pytest 8.4.2 has PYSEC-2026-1845 /
+  CVE-2025-71176 (predictable `/tmp/pytest-of-{user}` directories), fixed only in 9.0.3; 8.x
+  gets no more releases. pytest 9 attaches its capture handlers to every non-propagating
+  logger, so `setup_logger()` now looks for its own (named) handler instead of any handler
+  before setting up the log file.
+
 ## 0.3.4 - 2026-11-28
 ### Added
 - `get_ip_neigh(details=False)`: the neighbor (ARP / NDP) table of the host, like `arp -a`

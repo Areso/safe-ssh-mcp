@@ -6,14 +6,21 @@ import inspect
 import socket
 import configparser
 import json
+import keyword
 import os
+import posixpath
+import stat
+import tomllib
 from datetime import datetime, timezone
-from typing import Optional, Dict, Any, Callable, ContextManager, List, Tuple
+from pathlib import Path
+from typing import Annotated, Optional, Dict, Any, Callable, ContextManager, List, Literal, Tuple, get_args
 from contextlib import contextmanager
 import signal
 import threading
 import time
 import argparse
+import pydoc
+import importlib.metadata
 import sys
 import re
 import shlex
@@ -26,6 +33,8 @@ import paramiko
 #from mcp.server.fastmcp import FastMCP
 #pip install fastmcp
 from fastmcp import FastMCP
+from fastmcp.resources import FileResource
+from pydantic import BeforeValidator
 
 
 class JSONFormatter(logging.Formatter):
@@ -65,6 +74,8 @@ LOG_FILE_NAME = "safe-ssh-mcp.log"
 # The log is rotated: at most LOG_MAX_BYTES in the current file plus LOG_BACKUP_COUNT old ones
 LOG_MAX_BYTES = 5_000_000
 LOG_BACKUP_COUNT = 3
+# setup_logger() names its handler, to tell it from the handlers others attach to the logger
+LOG_HANDLER_NAME = "safe-ssh-mcp"
 
 def default_log_path(
     platform: str = sys.platform,
@@ -136,12 +147,15 @@ def setup_logger(
         level = getattr(logging, env_level.upper(), level)
 
     logger_c = logging.getLogger("safe-ssh-mcp")
-    if not logger_c.handlers:
+    # Our own handler, not any handler: pytest 9 attaches its capture handlers to every
+    # non-propagating logger, and that does not mean this one is set up.
+    if not any(h.get_name() == LOG_HANDLER_NAME for h in logger_c.handlers):
         handler = open_log_handler(path)
         if handler is None:
             handler = logging.NullHandler()
         else:
             handler.setFormatter(JSONFormatter())
+        handler.set_name(LOG_HANDLER_NAME)
         logger_c.addHandler(handler)
         logger_c.setLevel(level)
     logger_c.propagate = False
@@ -152,8 +166,135 @@ def setup_logger(
 logger = setup_logger()
 logger.debug("Init logger")
 
+DOCS_URL = "https://github.com/Areso/safe-ssh-mcp"
+MAN_URL = "https://github.com/Areso/safe-ssh-mcp/tree/master/man"
+# A man page as plain markdown, for an agent to fetch; <tool> stands for the tool's name
+MAN_PAGE_URL = "https://raw.githubusercontent.com/Areso/safe-ssh-mcp/master/man/<tool>.md"
+
+# Sent to the client once per session (the initialize result); Claude Code puts it into the
+# system prompt. What all tools share, so that no tool description repeats it: a few lines.
+SERVER_INSTRUCTIONS = f"""\
+Read-only diagnostics of Linux hosts over SSH: no built-in tool changes the host. custom_* \
+tools are the operator's own commands (TOML files in /etc/safe-ssh-mcp/tools.d: owned by \
+root, dirs 755, files 644), not covered by that.
+Manual of each tool (output format, limits): resource man://<tool>, or {MAN_PAGE_URL}; \
+man://README: parameters every tool shares.
+password_env is the NAME of an environment variable of the server that holds the SSH \
+password (SAFE_SSH_PWD...), never the password itself."""
+
 # Initialize MCP Server
-mcp = FastMCP("SRE Collector")
+mcp = FastMCP("SRE Collector", instructions=SERVER_INSTRUCTIONS)
+# MCP tool annotation of every built-in tool: it does not change the host. Not set on custom
+# tools, whose commands are the operator's and may write.
+READ_ONLY = {"readOnlyHint": True}
+
+
+def config_file_path() -> str:
+    """mcp_config.ini next to this file: in site-packages for a pip or uvx install."""
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "mcp_config.ini")
+
+
+# Where pyproject.toml's data-files put the man pages, under the install prefix
+MAN_DATA_DIR = "share/safe-ssh-mcp/man"
+
+
+def man_dir() -> Optional[str]:
+    """The directory of the man pages: man/ next to this file (a git checkout), else the copy
+    a pip or uvx install puts in <prefix>/share/safe-ssh-mcp/man. None if neither is there."""
+    here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "man")
+    if os.path.isfile(os.path.join(here, "README.md")):
+        return here
+    try:
+        files = importlib.metadata.distribution("safe-ssh-mcp").files or []
+    except importlib.metadata.PackageNotFoundError:
+        return None
+    for f in files:
+        if f.as_posix().endswith(f"{MAN_DATA_DIR}/README.md"):
+            return os.path.dirname(os.path.abspath(f.locate()))
+    return None
+
+
+def man_page_names(directory: str) -> List[str]:
+    """The pages of directory, README first."""
+    return sorted(f[:-3] for f in os.listdir(directory) if f.endswith(".md"))
+
+
+def register_man_resources(directory: Optional[str]) -> List[str]:
+    """Serves each page of directory as the MCP resource man://<page> (man://README is what
+    all tools share), so that a client reads the manual of the installed version, offline.
+    Returns the page names."""
+    if directory is None:
+        logger.warning("man pages not found: no man:// resources")
+        return []
+    names = man_page_names(directory)
+    for name in names:
+        mcp.add_resource(FileResource(uri=f"man://{name}", name=name, mime_type="text/markdown",
+                                      path=Path(directory, f"{name}.md").resolve()))
+    return names
+
+register_man_resources(man_dir())
+
+
+def read_man_page(name: str) -> str:
+    """--man: the page of name, or the list of pages when name is empty. Raises ValueError
+    with a message for the user when there is no such page."""
+    directory = man_dir()
+    if directory is None:
+        raise ValueError(f"man pages not found in this install; read them at {MAN_URL}")
+    names = man_page_names(directory)
+    if not name:
+        return "\n".join(names) + "\n"
+    # only a listed name, so that name cannot be a path
+    if name not in names:
+        raise ValueError(f"no man page {name!r}; safe-ssh-mcp --man lists them")
+    with open(os.path.join(directory, f"{name}.md"), encoding="utf-8") as f:
+        return f.read()
+
+
+def server_version() -> str:
+    try:
+        return importlib.metadata.version("safe-ssh-mcp")
+    except importlib.metadata.PackageNotFoundError:
+        return "(version unknown: not installed as a package)"
+
+
+def help_epilog() -> str:
+    """The end of --help: the files and environment variables the server reads, and where
+    the docs are. An install from PyPI has only mcp_ssh.py, so this is where a person, or an
+    agent with a shell, can find them."""
+    config = config_file_path()
+    config_state = "found" if os.path.isfile(config) else "not found: built-in defaults"
+    if not hasattr(os, "geteuid"):
+        tools_state = "not supported on this platform"
+    else:
+        try:
+            tools_state = f"{sum(f.endswith('.toml') for f in os.listdir(CUSTOM_TOOLS_DIR))} .toml files"
+        except FileNotFoundError:
+            tools_state = "not found: no custom tools"
+        except OSError as e:
+            tools_state = f"not readable: {e.strerror}"
+    log = os.environ.get("SAFE_SSH_MCP_LOG_FILE") or default_log_path()
+    man = man_dir()
+    if man is None:
+        man_state = "not found: see docs below"
+    else:
+        man_state = f"{man} ({len(man_page_names(man))} pages: --man TOOL, MCP resources man://<tool>)"
+    return f"""files:
+  config        {config} ({config_state})
+  man pages     {man_state}
+  custom tools  {CUSTOM_TOOLS_DIR}/*.toml ({tools_state}); loaded only if root alone can change them
+  log           {log}
+
+environment:
+  SAFE_SSH_PWD*          SSH passwords: tools take the variable's NAME as password_env
+  SSH_KEY_PASSPHRASE     passphrase of the key in key_path (ssh_key_passphrase_method=ENV_VAR)
+  SAFE_SSH_MCP_LOG_FILE  the log file; SAFE_SSH_MCP_LOG_LEVEL its level (default INFO)
+
+docs:
+  {DOCS_URL}  README: means of connection, custom tools
+  {MAN_URL}  one page per tool
+"""
+
 
 def load_config():
     config = configparser.ConfigParser()
@@ -163,8 +304,7 @@ def load_config():
         "host": "127.0.0.1",
         "port": "8000"
     }
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    config_file_name = os.path.join(script_dir, "mcp_config.ini")
+    config_file_name = config_file_path()
     if os.path.exists(config_file_name):
         config.read(config_file_name)
         if "server" in config:
@@ -203,6 +343,54 @@ def get_ssh_auth_options(key_path: Optional[str]) -> Dict[str, Any]:
     raise ValueError(
         f"Unsupported ssh_key_passphrase_method: {ssh_key_passphrase_method}"
     )
+
+
+# Tools take password_env, the NAME of an environment variable of this server that holds
+# the SSH password, never the password itself: a password the model passes ends up in its
+# context, the provider's logs and the client's transcript. allow_password_env in
+# mcp_config.ini turns it off (on when the file or the setting is missing). The password
+# goes only to a host whose key is already in known_hosts, and no setting changes that
+# (decision_records/password_env.md). Only variables named SAFE_SSH_PWD... can be used, so
+# the agent cannot send another secret of the server's environment (AWS_SECRET_ACCESS_KEY,
+# SSH_KEY_PASSPHRASE) as a password.
+allow_password_env = True
+PASSWORD_ENV_PREFIX = "SAFE_SSH_PWD"
+PASSWORD_ENV_NAME_PATTERN = re.compile(rf"{PASSWORD_ENV_PREFIX}[A-Za-z0-9_]{{0,116}}")
+PASSWORD_ENV_DISABLED_ERROR = (
+    "password_env is turned off on this server (allow_password_env=false in mcp_config.ini). "
+    "Use key authentication: key_path, or the keys in ssh-agent."
+)
+PASSWORD_ENV_NAME_ERROR = (
+    "Invalid password_env: give the NAME of an environment variable of the MCP server that "
+    f"holds the password and starts with {PASSWORD_ENV_PREFIX} (e.g. {PASSWORD_ENV_PREFIX} or "
+    f"{PASSWORD_ENV_PREFIX}_PROD; letters, digits and _), never the password itself."
+)
+PASSWORD_ENV_NEW_HOSTKEY_ERROR = (
+    "password_env cannot be used with accept_new_hostkey=True: the password is sent only to a "
+    "host whose key is already in known_hosts. Add the host's key to known_hosts first (e.g. "
+    "connect once with ssh and check the fingerprint), or use key authentication."
+)
+PASSWORD_ENV_UNSET_ERROR = (
+    "password_env names an environment variable that is not set (or is empty) in the MCP "
+    "server's environment. Set it where the server is started (e.g. the env block of the MCP "
+    "client's config) and restart the server."
+)
+
+
+def password_from_env(password_env: Any, accept_new_hostkey: bool) -> Tuple[Optional[str], Optional[str]]:
+    """Returns (the password that password_env names, None), or (None, an error for the caller)."""
+    if password_env is None:
+        return None, None
+    if not allow_password_env:
+        return None, PASSWORD_ENV_DISABLED_ERROR
+    if not isinstance(password_env, str) or not PASSWORD_ENV_NAME_PATTERN.fullmatch(password_env):
+        return None, PASSWORD_ENV_NAME_ERROR
+    if accept_new_hostkey:
+        return None, PASSWORD_ENV_NEW_HOSTKEY_ERROR
+    password = os.environ.get(password_env)
+    if not password:
+        return None, PASSWORD_ENV_UNSET_ERROR
+    return password, None
 
 
 # The `timeout` every tool takes, in seconds: it comes from the caller (an LLM), so it is
@@ -474,7 +662,7 @@ def run_ssh_command(
     user: str,
     cmd_str: str,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout_s: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
@@ -484,6 +672,9 @@ def run_ssh_command(
     collected_at = datetime.now(timezone.utc).isoformat()
     if not is_valid_timeout(timeout_s):
         return {"ok": False, "error": TIMEOUT_ERROR}
+    password, error = password_from_env(password_env, accept_new_hostkey)
+    if error:
+        return {"ok": False, "error": error}
     
     # 1. Expand the path and validate it BEFORE attempting to connect
     if key_path:
@@ -526,9 +717,9 @@ def run_ssh_command(
         if key_path:
             auth_msg += f"The key at '{key_path}' was rejected. Verify it is correct and unlocked."
         elif password:
-            auth_msg += "The provided password was rejected."
+            auth_msg += "The password from password_env was rejected."
         else:
-            auth_msg += "No valid SSH key or password was provided, and the server rejected default keys."
+            auth_msg += "No valid SSH key or password_env was provided, and the server rejected default keys."
         return {"ok": False, "error": auth_msg}
         
     # 3. Catch specific network/protocol errors for better AI debugging
@@ -549,6 +740,20 @@ def run_ssh_command(
         return {"ok": False, "error": f"Unexpected error: {str(e)}"}
 
 # ---- Shared validators ----
+
+# An enum parameter (a closed list of values) is typed Annotated[Literal[...], BeforeValidator(f)].
+# The Literal puts the values in the tool schema as an enum, so the model sees them. f is the
+# tool's own normalization (lower-casing, or the parameter's normalize_*), run by FastMCP before
+# the enum check, so 'HTTPS' works through MCP as it does in a direct call. The tool checks
+# again, the same way, for direct calls. See decision_records/case_insensitive_enums.md.
+
+def lowercase_enum_value(value: Any) -> Any:
+    """Lower-cases a string for a lower-case enum; anything else is left for the check to reject."""
+    return value.lower() if isinstance(value, str) else value
+
+def enum_values(enum_type: Any) -> Tuple[str, ...]:
+    """The values of an enum parameter type, Annotated[Literal[...], BeforeValidator(...)]."""
+    return get_args(get_args(enum_type)[0])
 
 # Unit spellings accepted in a relative `since`, mapped to one canonical form that both
 # systemd (journalctl, coredumpctl) and util-linux (dmesg, last, lastb) parse the same way.
@@ -834,8 +1039,21 @@ def is_valid_ip_address(address: Any) -> bool:
         return False
     return True
 
+def dns_record_type_before_check(value: Any) -> Any:
+    """The BeforeValidator of record_type: the tool's own normalizer (any case, spaces around),
+    so 'mx' becomes 'MX'. A value that is not a record type is returned unchanged, for the
+    enum check to reject it with the caller's value in the message."""
+    normalized = normalize_dns_record_type(value)
+    if normalized is None:
+        return value
+    return normalized
+
 # Closed list on purpose: no ANY (refused by most servers) and no AXFR/IXFR (zone transfers)
-DNS_RECORD_TYPES = ("A", "AAAA", "CNAME", "MX", "NS", "TXT", "SOA", "PTR", "SRV", "CAA")
+DnsRecordType = Annotated[
+    Literal["A", "AAAA", "CNAME", "MX", "NS", "TXT", "SOA", "PTR", "SRV", "CAA"],
+    BeforeValidator(dns_record_type_before_check),
+]
+DNS_RECORD_TYPES = enum_values(DnsRecordType)
 DNS_RECORD_TYPE_ERROR = "Invalid record_type, should be one of: " + ", ".join(DNS_RECORD_TYPES)
 DNS_SERVER_ERROR = (
     "Invalid server. Use the IPv4/IPv6 address or the hostname of a DNS server, e.g. '8.8.8.8'."
@@ -879,7 +1097,8 @@ def is_valid_pid(pid: Any) -> bool:
 
 # Closed list on purpose: 'debug' starts an interactive gdb session and 'dump'
 # writes the raw core (process memory, may hold secrets) - neither is diagnostic-safe.
-COREDUMP_COMMANDS = ("list", "info")
+CoredumpCommand = Annotated[Literal["list", "info"], BeforeValidator(lowercase_enum_value)]
+COREDUMP_COMMANDS = enum_values(CoredumpCommand)
 COREDUMP_COMMAND_ERROR = "Invalid command, should be one of: " + ", ".join(COREDUMP_COMMANDS)
 
 def is_valid_coredump_command(command: Any) -> bool:
@@ -983,6 +1202,26 @@ def as_root_or_plain(cmd: str, plain_note: str) -> str:
         f"""else if [ "$(id -u)" != 0 ]; then echo {shlex.quote(plain_note)}; fi; {cmd}; fi"""
     )
 
+def as_root_script_cmd(
+    script: str, args: List[str], plain_note: str, answer_exit_codes: Tuple[int, ...] = (0,),
+) -> str:
+    """
+    Runs a fixed script, `sh -c "$S" sh ARGS...`, through sudo -n / doas -n, and as the login
+    user after plain_note when that is refused. args must be validated values: they reach the
+    script only as its positional arguments, shell-quoted. An exit code of the root run in
+    answer_exit_codes is an answer (e.g. "no such process"): it is printed and returned. Any
+    other one is taken as a refusal and triggers the plain run.
+    """
+    run = 'sh -c "$S" sh ' + " ".join(shlex.quote(arg) for arg in args)
+    answered = " || ".join(f'[ "$rc" -eq {code} ]' for code in answer_exit_codes)
+    return (
+        f"S={shlex.quote(script)}; {AS_ROOT_PREFIX}"
+        f'if [ -n "$AS_ROOT" ]; then out=$($AS_ROOT {run} 2>/dev/null); rc=$?; '
+        f"if {answered}; then "
+        """printf '%s\\n' "$out"; exit "$rc"; fi; fi; """
+        f"""if [ "$(id -u)" != 0 ]; then echo {shlex.quote(plain_note)}; fi; {run}"""
+    )
+
 DOCKER_PREFIX = (
     "if ! command -v docker >/dev/null 2>&1; then "
     "echo 'docker is not installed on this host' >&2; exit 127; fi; "
@@ -1055,28 +1294,46 @@ _TOKEN_BODY = r"(?:(?<=sk_live_)[A-Za-z0-9]{10,}|(?<=ghp_)[A-Za-z0-9]{30,}|(?<=x
 _TOKEN_PREFIX_RULE = rf"(?P<k>\b{_TOKEN_PREFIXES})(?P<v>{_TOKEN_BODY})\b"
 # Each pattern has a group k (kept), a group v (replaced) and, optionally, a group s (kept).
 # The order matters: a narrow rule runs before the broad one that would match the same text.
+# Between a name and its value only spaces and tabs ([ \t]), never a newline: an empty value
+# (Master_SSL_Key: in SHOW REPLICA STATUS, Environment=API_TOKEN=) must not take the start of
+# the next line as its value.
+# A string literal in SQL: '...' (with '' or \' inside), E'...' and $tag$...$tag$ (PostgreSQL),
+# "..." (MySQL). One cut off before its closing quote (a query shown as its first 200
+# characters) ends at the end of the line.
+_SQL_LITERAL = r"""(?:E?'(?:[^'\\\n]|''|\\.)*(?:'|$)|"(?:[^"\\\n]|""|\\.)*(?:"|$)|\$(?P<tag>\w*)\$.*?(?:\$(?P=tag)\$|$))"""
 SECRET_PATTERNS = tuple(re.compile(pattern, flags) for pattern, flags in (
     # PEM private keys, whole block
     (r"(?P<k>-----BEGIN [A-Z ]*PRIVATE KEY-----)(?P<v>.*?)(?P<s>-----END [A-Z ]*PRIVATE KEY-----)", re.DOTALL),
     # scheme://user:password@host, and scheme://:password@host (Redis has no user)
     (r"(?P<k>\b[a-z][a-z0-9+.-]*://[^\s/:@'\"]*:)(?P<v>(?!<redacted>)[^\s@/'\"]+)(?=@)", re.IGNORECASE),
     # Authorization: Bearer xyz / Basic xyz / xyz
-    (r"(?P<k>\bAuthorization:\s*(?:(?:Bearer|Basic|Token|Digest)\s+)?)(?P<v>(?!<redacted>)[^\s'\"]+)", re.IGNORECASE),
-    (r"(?P<k>\bBearer\s+)(?P<v>[A-Za-z0-9._~+/=-]{8,})", 0),
+    (r"(?P<k>\bAuthorization:[ \t]*(?:(?:Bearer|Basic|Token|Digest)[ \t]+)?)(?P<v>(?!<redacted>)[^\s'\"]+)", re.IGNORECASE),
+    (r"(?P<k>\bBearer[ \t]+)(?P<v>[A-Za-z0-9._~+/=-]{8,})", 0),
     # --password=x, --password x, --api-key x, --db-password x, --client-secret x, ...
     # (nothing may follow the word: --password-stdin and --password-file take no secret)
-    (rf"(?P<k>--[A-Za-z0-9_-]*{_SECRET_WORDS}(?:=|\s+))(?P<v>{_SECRET_VALUE})", re.IGNORECASE),
+    (rf"(?P<k>--[A-Za-z0-9_-]*{_SECRET_WORDS}(?:=|[ \t]+))(?P<v>{_SECRET_VALUE})", re.IGNORECASE),
     # mysql -pSECRET (the password is attached to -p; -p alone prompts, -P is the port)
     (r"(?P<k>\b(?:mysql|mysqldump|mysqladmin|mysqlcheck|mysqlimport|mariadb|mariadb-dump|mariadb-admin)\b"
      r"[^\n|;&]*?\s-p)(?P<v>(?!<redacted>)(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s'\"]+))", 0),
     # sshpass -p SECRET
-    (rf"(?P<k>\bsshpass\s+-p\s*)(?P<v>{_SECRET_VALUE})", 0),
+    (rf"(?P<k>\bsshpass[ \t]+-p[ \t]*)(?P<v>{_SECRET_VALUE})", 0),
     # curl -u user:password / --user user:password
-    (r"(?P<k>\s(?:-u|--user)\s*[^\s:'\"]+:)(?P<v>(?!<redacted>)[^\s'\"]+)", 0),
+    (r"(?P<k>\s(?:-u|--user)[ \t]*[^\s:'\"]+:)(?P<v>(?!<redacted>)[^\s'\"]+)", 0),
+    # Passwords in SQL statements, as a database shows them in its session list or its log
+    # (PostgreSQL logs a failed statement; MariaDB shows them in the processlist). Before the
+    # name=value rules below: in SET PASSWORD = PASSWORD('x') they would take "PASSWORD(" for
+    # the value and leave the literal.
+    # ALTER ROLE app PASSWORD 'x', CREATE USER MAPPING ... (password 'x')
+    (rf"(?P<k>\bPASSWORD[ \t]+)(?P<v>{_SQL_LITERAL})", re.IGNORECASE | re.MULTILINE),
+    # CREATE / ALTER USER ... IDENTIFIED BY 'x', IDENTIFIED WITH mysql_native_password BY 'x'
+    (rf"(?P<k>\bIDENTIFIED(?:[ \t]+WITH[ \t]+\S+)?[ \t]+BY[ \t]+)(?P<v>{_SQL_LITERAL})", re.IGNORECASE | re.MULTILINE),
+    # SET PASSWORD [FOR user] = 'x', and = PASSWORD('x') (the whole call is the value)
+    (rf"(?P<k>\bSET[ \t]+PASSWORD(?:[ \t]+FOR[ \t]+\S+)?[ \t]*=[ \t]*)"
+     rf"(?P<v>(?P<fn>(?:OLD_)?PASSWORD[ \t]*\([ \t]*)?{_SQL_LITERAL}(?(fn)[ \t]*\)))", re.IGNORECASE | re.MULTILINE),
     # STRIPE_KEY=x, MYSQL_PWD=x, GITHUB_PAT=x, but not PRIMARY_KEY=x
-    (rf"(?P<k>\b{_SECRET_SUFFIX_NAME}[\"']?\s*[=:]\s*)(?P<v>{_SECRET_VALUE})", re.IGNORECASE),
+    (rf"(?P<k>\b{_SECRET_SUFFIX_NAME}[\"']?[ \t]*[=:][ \t]*)(?P<v>{_SECRET_VALUE})", re.IGNORECASE),
     # DB_PASSWORD=x, export API_TOKEN=x, password: x, "secret": "x"
-    (rf"(?P<k>\b[A-Za-z0-9_.-]*{_SECRET_WORDS}[A-Za-z0-9_.-]*[\"']?\s*[=:]\s*)(?P<v>{_SECRET_VALUE})", re.IGNORECASE),
+    (rf"(?P<k>\b[A-Za-z0-9_.-]*{_SECRET_WORDS}[A-Za-z0-9_.-]*[\"']?[ \t]*[=:][ \t]*)(?P<v>{_SECRET_VALUE})", re.IGNORECASE),
     # sk_live_..., ghp_..., xoxb-..., AKIA... anywhere, by the token's own prefix. Last, so that
     # a token already replaced as the value of an assignment is not counted twice.
     (_TOKEN_PREFIX_RULE, 0),
@@ -1212,37 +1469,37 @@ def redact_k8s_describe(text: str) -> Tuple[str, int]:
 
 DISK_FREE_CMD = "df -h"
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_disk_free(
     host: str,
     user: str,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Collects disk usage (df -h) from a remote Linux host via SSH.
+    Disk space per filesystem (df -h).
     """
-    return run_ssh_command(host, user, DISK_FREE_CMD, port, password, key_path, timeout, accept_new_hostkey)
+    return run_ssh_command(host, user, DISK_FREE_CMD, port, password_env, key_path, timeout, accept_new_hostkey)
 
 INODE_USAGE_CMD = "df -i"
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_inode_usage(
     host: str,
     user: str,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Collects inode usage (df -i) from a remote Linux host via SSH.
+    Inode usage per filesystem (df -i).
     """
-    return run_ssh_command(host, user, INODE_USAGE_CMD, port, password, key_path, timeout, accept_new_hostkey)
+    return run_ssh_command(host, user, INODE_USAGE_CMD, port, password_env, key_path, timeout, accept_new_hostkey)
 
 # Shell metacharacters rejected in the paths and the grep filter that get_disk_usage,
 # get_list_of_files, get_list_of_files_with_filter and get_lockfiles take
@@ -1250,20 +1507,19 @@ def get_inode_usage(
 # shell-quoted; this keeps out values that only make sense as shell code.
 FORBIDDEN_CHARS = r'[|&;<>()$`{}]'
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_disk_usage(
     host: str,
     user: str,
     abs_path: str = "/",
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Collects disk usage for a specific abs path from a remote Linux host via SSH.
-    Returns the top 20 largest files/folders in the specified directory.
+    The 20 largest entries directly under abs_path, with their size (du -sh).
     """
     if not isinstance(abs_path, str):
         return {"ok": False, "error": "Path must be a string"}
@@ -1279,27 +1535,26 @@ def get_disk_usage(
     quoted_path = shlex.quote(abs_path)
     cmd = f"find {quoted_path} -mindepth 1 -maxdepth 1 -exec du -sh -- {{}} + 2>/dev/null | sort -rh | head -n 20"
     result = run_ssh_command(
-        host, user, cmd, port, password, key_path, timeout, accept_new_hostkey, 
+        host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey, 
         success_exit_codes=(0, 1) # du may return 1 on partial permission denied
     )
     if result["ok"]:
         result["path"] = abs_path
     return result
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_list_of_files(
     host: str,
     user: str,
     abs_path: str = "/",
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Collects list of files for a specific abs path from a remote Linux host via SSH.
-    Returns with -lah option
+    Lists a directory (ls -lah abs_path).
     """
     if not isinstance(abs_path, str):
         logger.error(f"get_list_of_files tool: Path must be string")
@@ -1318,28 +1573,27 @@ def get_list_of_files(
     quoted_path = shlex.quote(abs_path)
     cmd = f"ls {quoted_path} -lah"
     result = run_ssh_command(
-        host, user, cmd, port, password, key_path, timeout, accept_new_hostkey, 
+        host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey, 
         success_exit_codes=(0, 1) # du may return 1 on partial permission denied
     )
     if result["ok"]:
         result["path"] = abs_path
     return result
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_list_of_files_with_filter(
     host: str,
     user: str,
     abs_path: str = "/",
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     filter: str = "",
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Collects list of files for a specific abs path with filter (grep) applied from a remote Linux host via SSH.
-    -lah option is applied.
+    Lists a directory (ls -lah abs_path), keeping the lines that match filter (grep).
     """
     if not isinstance(abs_path, str):
         logger.error(f"get_list_of_files_with_filter tool: Path must be string")
@@ -1367,7 +1621,7 @@ def get_list_of_files_with_filter(
     # grep reads it as options, e.g. -r, and prints file contents)
     cmd = f"ls {quoted_path} -lah | grep -e {quoted_filter} "
     result = run_ssh_command(
-        host, user, cmd, port, password, key_path, timeout, accept_new_hostkey,
+        host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey,
         success_exit_codes=(0, 1) # du may return 1 on partial permission denied
     )
     if result["ok"]:
@@ -1388,7 +1642,7 @@ LOCKFILE_MAX_FILES_WITH_CONTENTS = 20
 LOCKFILE_MAX_BYTES_PER_FILE = 5_000_000
 LOCKFILE_MAX_BYTES_TOTAL = 10_000_000
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_lockfiles(
     host: str,
     user: str,
@@ -1396,28 +1650,15 @@ def get_lockfiles(
     include_contents: bool = False,
     max_depth: int = 4,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Finds dependency lockfiles under the given absolute app paths on a remote Linux host via SSH:
-    composer.lock (PHP), package-lock.json, yarn.lock, pnpm-lock.yaml (Node.js),
-    requirements*.txt, poetry.lock, uv.lock, Pipfile.lock (Python), Gemfile.lock (Ruby),
-    go.sum (Go) and Cargo.lock (Rust).
-    Skips node_modules, vendor, .git, venv and .venv directories.
-    Lists the files found with size and mtime (ls -l). With include_contents=True prints the files
-    instead (the first 20 found), each after a '===== <path> (<size> bytes) =====' line.
-    A file is always printed WHOLE or not at all, never cut: a file over 5 MB, or one that would
-    take the output over 10 MB in total, gets a '===== <path> (skipped: ...) =====' line instead.
-    The output can be several MB - call without include_contents first to see the sizes,
-    then narrow abs_paths to the application you need.
-    With include_contents=True, credentials in URLs (--index-url https://user:<redacted>@host,
-    git+https://<redacted>@host, ?private_token=<redacted>, &sig=<redacted>) and known token prefixes are replaced by '<redacted>', and
-    redaction.replaced says how many; the sizes in the '=====' lines are those of the files
-    on disk. Only these forms are caught, so that package names and versions stay intact:
-    a secret written another way is still shown. ${VAR} placeholders stay visible.
+    Finds dependency lockfiles (composer.lock, package-lock.json, poetry.lock, go.sum,
+    Cargo.lock, ...) under abs_paths, with sizes. include_contents=True prints them, with
+    credentials in URLs and tokens redacted; call without it first: they can be MBs.
     """
     MAX_PATHS = 10
 
@@ -1468,7 +1709,7 @@ def get_lockfiles(
         # busybox find has no -printf, so ls -l for size and mtime
         cmd = f"{find_cmd} -exec ls -l {{}} + 2>/dev/null"
     result = run_ssh_command(
-        host, user, cmd, port, password, key_path, timeout, accept_new_hostkey,
+        host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey,
         success_exit_codes=(0, 1) # find returns 1 on partial permission denied
     )
     if include_contents:
@@ -1477,21 +1718,19 @@ def get_lockfiles(
         result["paths"] = normalized_paths
     return result
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_is_installed(
     host: str,
     user: str,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     binary: str = "ls",
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Checks whether a binary/command is installed and callable on a remote Linux host via SSH
-    (command -v, in the PATH of the SSH session). binary is a program name, not a path:
-    ASCII letters, digits and . _ + - , starting with a letter or digit (e.g. nginx, g++).
+    Whether a program is in the PATH of the SSH session (command -v binary).
     """
     error = binary_name_error(binary)
     if error:
@@ -1501,7 +1740,7 @@ def get_is_installed(
     cmd = f"if command -v {quoted_binary} >/dev/null 2>&1; then echo 'installed'; else echo 'not installed'; fi"
     logger.info(cmd)
     return run_ssh_command(
-        host, user, cmd, port, password, key_path, timeout, accept_new_hostkey
+        host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey
     )
 
 # The source package columns are there because Debian/Ubuntu security data is keyed by
@@ -1540,30 +1779,19 @@ RPM_PACKAGES_FILTER = r"""awk -F'\t' '$1 != "gpg-pubkey"'"""
 RPM_LIST_INSTALLED = f"rpm -qa --qf '{RPM_FORMAT}' | {RPM_PACKAGES_FILTER}"
 RPM_HEADER = "# rpm, tab-separated: package epoch version release architecture source_rpm"
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_installed_packages(
     host: str,
     user: str,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Lists installed packages with versions on a remote Linux host via SSH, using the first
-    available package manager. The FIRST output line starts with '#' and names the package
-    manager and the columns; the rest is one package per line:
-    dpkg (Debian/Ubuntu), tab-separated: package, version, architecture, status ('ii' installed,
-      'hi' installed and held), source_package, source_version. Security advisories for
-      Debian/Ubuntu are keyed by SOURCE package (openssh, not openssh-server).
-      Removed packages whose config files are left behind (state 'rc') are not listed.
-    rpm (RHEL/Fedora/SUSE), tab-separated: package, epoch (0 if the package has none), version,
-      release, architecture, source_rpm (file name of the source RPM, e.g.
-      openssh-8.7p1-38.el9.src.rpm for openssh-server). Compare versions as epoch:version-release.
-      Imported GPG keys (gpg-pubkey) are not listed.
-    apk (Alpine), tab-separated: package, version, architecture, origin. Security advisories for
-      Alpine are keyed by ORIGIN (openssl, not libcrypto3); it has the same version as the package.
+    Installed packages with versions (dpkg, rpm or apk), with the source package or origin
+    that security advisories are keyed by.
     """
     cmd = (
         # pipefail keeps the exit code of dpkg-query and rpm, which awk would otherwise mask
@@ -1574,7 +1802,7 @@ def get_installed_packages(
         "elif command -v apk >/dev/null 2>&1; then echo '# apk: name-version'; apk info -v; "
         "else echo 'No supported package manager found (dpkg, rpm, apk)' >&2; exit 127; fi"
     )
-    return run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+    return run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
 
 def dmesg_cmd(safe_since: Optional[str] = None) -> str:
     """Builds the get_dmesg command (as root). safe_since must come from normalize_since."""
@@ -1583,24 +1811,19 @@ def dmesg_cmd(safe_since: Optional[str] = None) -> str:
         cmd += f" --since {shlex.quote(safe_since)}"
     return as_root(cmd)
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_dmesg(
     host: str,
     user: str,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
     since: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Collects dmesg log from a remote Linux host via SSH.
-    Reading the kernel log usually requires root: when the login user is not root,
-    the command is run through passwordless sudo or doas (sudo -n / doas -n).
-    Optional since limits it to recent messages: '30 min ago', '2 hours ago', 'today',
-    'yesterday' or 'YYYY-MM-DD HH:MM:SS'. It requires util-linux 2.37+ on the remote host;
-    on older hosts dmesg fails with an unrecognized option error - then call without since.
+    The kernel log (dmesg); since, e.g. '2 hours ago', needs util-linux 2.37+.
     """
     safe_since = None
     if since is not None:
@@ -1608,39 +1831,39 @@ def get_dmesg(
         if safe_since is None:
             return {"ok": False, "error": SINCE_ERROR}
     cmd = dmesg_cmd(safe_since)
-    return run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+    return run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
 
 UPTIME_CMD = "uptime"
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_uptime(
     host: str,
     user: str,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Collects uptime from a remote Linux host via SSH
+    Uptime and load average (uptime).
     """
-    return run_ssh_command(host, user, UPTIME_CMD, port, password, key_path, timeout, accept_new_hostkey)
+    return run_ssh_command(host, user, UPTIME_CMD, port, password_env, key_path, timeout, accept_new_hostkey)
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_current_datetime(
     host: str,
     user: str,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Collects current datetime from a remote Linux host via SSH
+    Current date and time on the host (date).
     """
-    return run_ssh_command(host, user, "date", port, password, key_path, timeout, accept_new_hostkey)
+    return run_ssh_command(host, user, "date", port, password_env, key_path, timeout, accept_new_hostkey)
 
 # uname -n is POSIX and is there even when the hostname program is not (minimal images).
 # The FQDN lookup may ask DNS, so it gets its own short timeout and is optional.
@@ -1655,57 +1878,54 @@ HOSTNAME_CMD = (
     """if [ -n "$fqdn" ]; then printf 'fqdn: %s\\n' "$fqdn"; fi"""
 )
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_hostname(
     host: str,
     user: str,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Collects the hostname of a remote Linux host via SSH, as the host itself reports it.
-    Output: "hostname: <name>" (the kernel hostname, uname -n), then "fqdn: <name>"
-    (hostname -f) when the host can resolve its fully qualified name; that line is
-    absent otherwise.
+    Hostname (uname -n) and FQDN (hostname -f) as the host reports them.
     """
-    return run_ssh_command(host, user, HOSTNAME_CMD, port, password, key_path, timeout, accept_new_hostkey)
+    return run_ssh_command(host, user, HOSTNAME_CMD, port, password_env, key_path, timeout, accept_new_hostkey)
 
 OS_RELEASE_CMD = "cat /etc/os-release"
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_distroname_version(
     host: str,
     user: str,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Collects distr details from os-release from a remote Linux host via SSH
+    Distribution name and version (/etc/os-release).
     """
-    return run_ssh_command(host, user, OS_RELEASE_CMD, port, password, key_path, timeout, accept_new_hostkey)
+    return run_ssh_command(host, user, OS_RELEASE_CMD, port, password_env, key_path, timeout, accept_new_hostkey)
 
 KERNEL_VERSION_CMD = "uname -srvm"
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_kernel_version(
     host: str,
     user: str,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Collects kernel name, release, build version and architecture (uname -srvm) from a remote Linux host via SSH
+    Kernel name, release, build and architecture (uname -srvm).
     """
-    return run_ssh_command(host, user, KERNEL_VERSION_CMD, port, password, key_path, timeout, accept_new_hostkey)
+    return run_ssh_command(host, user, KERNEL_VERSION_CMD, port, password_env, key_path, timeout, accept_new_hostkey)
 
 # One line "package: <name> <version>" with the distro package version of the C library.
 # Prints nothing (and still succeeds) when the package manager or the package is missing.
@@ -1728,60 +1948,51 @@ LIBC_VERSION_CMD = (
     f"{LIBC_PACKAGE_GLIBC_CMD}; fi"
 )
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_libc_version(
     host: str,
     user: str,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Collects C library implementation and version (glibc or musl) from a remote Linux host via SSH.
-    Uses ldd --version; musl is detected by the presence of /lib/ld-musl-* loader.
-    The last line, "package: <name> <version>", is the distro package version
-    (e.g. 2.39-0ubuntu8.9, 2.34-289.el9, 1.2.6-r3) that security data is keyed by;
-    it is taken from dpkg, rpm or apk and is absent on other distros.
+    C library and version (glibc or musl), with its distro package version.
     """
-    return run_ssh_command(host, user, LIBC_VERSION_CMD, port, password, key_path, timeout, accept_new_hostkey)
+    return run_ssh_command(host, user, LIBC_VERSION_CMD, port, password_env, key_path, timeout, accept_new_hostkey)
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_sshd_effective_config(
     host: str,
     user: str,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Collects the effective sshd configuration (sshd -T) from a remote Linux host via SSH.
-    Shows the final values after defaults, includes and Match blocks are applied.
-    Requires root, since sshd -T reads the host keys: when the login user is not root,
-    the command is run through passwordless sudo or doas (sudo -n / doas -n).
+    Effective sshd configuration after defaults, includes and Match blocks (sshd -T).
     """
     # sshd lives in /usr/sbin, which is often not in PATH for non-root users
     cmd = 'SSHD=$(command -v sshd || echo /usr/sbin/sshd); ' + as_root('"$SSHD" -T')
-    return run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+    return run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_php_info(
     host: str,
     user: str,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Collects PHP details from a remote Linux host via SSH: CLI version and SAPI,
-    installed CGI (php-cgi) and FPM (php-fpm) binaries with their versions/SAPIs,
-    whether php-fpm or php-cgi processes are currently running, and, if Apache
-    is installed, whether mod_php is enabled in its config and loaded.
+    PHP CLI, php-fpm and php-cgi versions, whether they run, and whether Apache loads
+    mod_php.
     """
     # Distros name binaries differently (php-cgi8.2, php-fpm8.2, php-fpm82), hence the globs.
     # php-cgi -v reports "(cgi-fcgi)", php-fpm -v reports "(fpm-fcgi)".
@@ -1818,79 +2029,73 @@ def get_php_info(
         "(apachectl -M || apache2ctl -M) 2>/dev/null | grep -i 'php' "
         "|| echo '  no php module reported (or apachectl -M needs root)'; fi",
     ])
-    return run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+    return run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_systemd_list_all(
     host: str,
     user: str,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Lists all systemd units. USE THIS TOOL to check for running, stopped, or FAILED daemon/service/unit.
+    All systemd units and their state.
     """
     cmd = "systemctl list-units --all --no-pager"
-    return run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+    return run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
 
 SYSTEMD_FAILED_CMD = "systemctl list-units --state=failed --no-pager"
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_systemd_list_failed(
     host: str,
     user: str,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Lists failed systemd units. USE THIS TOOL to check for FAILED daemons/services/units.
+    Failed systemd units.
     """
     cmd = SYSTEMD_FAILED_CMD
-    return run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+    return run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_systemd_list_timers(
     host: str,
     user: str,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Lists all systemd timers. USE THIS TOOL to check for timers.
+    Systemd timers with their next and last run.
     """
     cmd = "systemctl list-timers --no-pager"
-    return run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+    return run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_systemd_status(
     daemon: str,
     host: str,
     user: str,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Gets the detailed status, logs, and error messages for a SPECIFIC systemd daemon/service/unit.
-    daemon is a unit name such as nginx, sshd.service or user@1000.service: ASCII letters,
-    digits and . - _ @ : only, starting with a letter or digit, at most 255 characters.
-    Process command lines and log lines in the output can hold secrets.
-    Values that look like secrets (passwords, tokens, keys, credentials in URLs) are replaced
-    by '<redacted>' before the output is returned; the "redaction" field of the result says
-    how many. It is pattern-based: a secret in an unusual form may still be shown, and a
-    harmless value that looks like one may be hidden.
+    systemctl status of one unit (daemon, e.g. nginx): state, main PID, recent log lines.
+    Values that look like secrets are redacted.
     """
     error = systemd_unit_name_error(daemon)
     if error:
@@ -1898,7 +2103,7 @@ def get_systemd_status(
         return {"ok": False, "error": error}
     # --: whatever follows is a unit name, never a systemctl option
     cmd = f"systemctl status -- {shlex.quote(daemon)}"
-    result = run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+    result = run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
     return redact_secrets_in_result(result)
 
 def systemd_unit_definition_cmd(daemon: str) -> str:
@@ -1906,37 +2111,28 @@ def systemd_unit_definition_cmd(daemon: str) -> str:
     # --: whatever follows is a unit name, never a systemctl option
     return f"systemctl cat --no-pager -- {shlex.quote(daemon)}"
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_systemd_unit_definition(
     daemon: str,
     host: str,
     user: str,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Gets the definition of a SPECIFIC systemd daemon/service/unit as systemd reads it
-    (systemctl cat): the unit file and every drop-in override, each after a '# /path' line.
-    USE THIS TOOL to see how a unit is run: ExecStart=, User=, WorkingDirectory=, Restart=,
-    StandardOutput= / StandardError= (where the program's output goes when it is not in the
-    journal), Environment= and EnvironmentFile= (only its path: the file's contents are not
-    read). A setting that is absent has its systemd default (StandardOutput=journal, Restart=no).
-    daemon is a unit name such as nginx, sshd.service or user@1000.service: ASCII letters,
-    digits and . - _ @ : only, starting with a letter or digit, at most 255 characters.
-    Values that look like secrets (passwords, tokens, keys, credentials in URLs) are replaced
-    by '<redacted>' before the output is returned; the "redaction" field of the result says
-    how many. It is pattern-based: a secret in an unusual form may still be shown, and a
-    harmless value that looks like one may be hidden.
+    How one unit is run (systemctl cat daemon): its unit file and drop-ins, with ExecStart=,
+    User=, Environment= and where its output goes. Values that look like secrets are
+    redacted.
     """
     error = systemd_unit_name_error(daemon)
     if error:
         logger.error(f"get_systemd_unit_definition tool: {error}")
         return {"ok": False, "error": error}
     cmd = systemd_unit_definition_cmd(daemon)
-    result = run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+    result = run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
     return redact_secrets_in_result(result, SYSTEMD_SECRET_PATTERNS)
 
 # BusyBox ps (Alpine) has neither `aux --sort` nor %cpu/%mem columns, so each tool tries
@@ -1964,118 +2160,89 @@ PS_TOP_MEM_CMD = (
     f"""{{ IFS= read -r header && printf '%s\\n' "$header"; {BUSYBOX_RSS_SORT}; }}; fi"""
 )
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_ps_aux_top_cpu_consumers(
     host: str,
     user: str,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Lists top 10 cpu consumers, CPU desc (ps aux --sort=-%cpu).
-    On BusyBox hosts (Alpine), where ps cannot sort, the output comes from `top -b -n 1`
-    instead: its first line starts with '# BusyBox', the columns differ, and %CPU is the
-    usage at this moment, not the average over the process lifetime that ps reports.
-    Process command lines can hold secrets (--password=..., URLs with credentials).
-    Values that look like secrets (passwords, tokens, keys, credentials in URLs) are replaced
-    by '<redacted>' before the output is returned; the "redaction" field of the result says
-    how many. It is pattern-based: a secret in an unusual form may still be shown, and a
-    harmless value that looks like one may be hidden.
+    Top 10 processes by CPU (ps aux). Values that look like secrets are redacted.
     """
     cmd = PS_TOP_CPU_CMD
-    result = run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+    result = run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
     return redact_secrets_in_result(result)
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_ps_aux_top_mem_consumers(
     host: str,
     user: str,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Lists top 10 mem consumers, MEM desc (ps aux --sort=-%mem).
-    On BusyBox hosts (Alpine), where ps cannot sort and has no %MEM, the output is
-    `ps -o pid,user,rss,vsz,args` sorted by RSS instead: its first line starts with
-    '# BusyBox' and sizes are in KB unless they carry an m or g suffix.
-    Process command lines can hold secrets (--password=..., URLs with credentials).
-    Values that look like secrets (passwords, tokens, keys, credentials in URLs) are replaced
-    by '<redacted>' before the output is returned; the "redaction" field of the result says
-    how many. It is pattern-based: a secret in an unusual form may still be shown, and a
-    harmless value that looks like one may be hidden.
+    Top 10 processes by memory (ps aux). Values that look like secrets are redacted.
     """
     cmd = PS_TOP_MEM_CMD
-    result = run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+    result = run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
     return redact_secrets_in_result(result)
 
 FREE_MEMORY_CMD = "free -h && echo && cat /proc/meminfo"
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_free_memory(
     host: str,
     user: str,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Returns free memory, swap (total/free), page cache, HugePages and so on
+    Memory, swap, page cache and HugePages (free -h, /proc/meminfo).
     """
     cmd = FREE_MEMORY_CMD
-    return run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+    return run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_mounts(
     host: str,
     user: str,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Lists mounted filesystems with their mount point, source device, filesystem type and
-    mount options (findmnt, as a tree; /proc/mounts if findmnt is not installed).
-    USE THIS TOOL to find a filesystem that was remounted read-only after an error ('ro' in
-    the options), to check options like noexec/nosuid, and to see network (nfs, cifs),
-    overlay and tmpfs mounts. For free space use get_disk_free instead.
+    Mounted filesystems with type and options (findmnt). Free space: get_disk_free.
     """
     cmd = "if command -v findmnt >/dev/null 2>&1; then findmnt; else cat /proc/mounts; fi"
-    return run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+    return run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_fstab(
     host: str,
     user: str,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Returns /etc/fstab of a remote Linux host via SSH as written, comments included: the
-    filesystems and swap configured to be mounted at boot, with their sources (UUID=, LABEL=
-    or a device), mount points, types and options (noauto, nofail, ro, ...).
-    What is mounted now is get_mounts; to find fstab entries that are not mounted, mounted
-    read-only by mistake or would fail on the next boot, use get_mount_problems.
-    Mount options can hold secrets (cifs password=, user=name%password).
-    Values that look like secrets (passwords, tokens, keys, credentials in URLs) are replaced
-    by '<redacted>' before the output is returned; the "redaction" field of the result says
-    how many. It is pattern-based: a secret in an unusual form may still be shown, and a
-    harmless value that looks like one may be hidden.
+    /etc/fstab as written. Values that look like secrets are redacted.
     """
     cmd = "cat /etc/fstab"
-    result = run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+    result = run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
     return redact_secrets_in_result(result, MOUNT_SECRET_PATTERNS)
 
 MOUNT_PROBLEMS_VERIFY_PLAIN_NOTE = (
@@ -2181,42 +2348,23 @@ def mount_problems_cmd(
         cmd = cmd.replace(placeholder, value)
     return cmd
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_mount_problems(
     host: str,
     user: str,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Finds filesystem mount problems on a remote Linux host via SSH, by checking /etc/fstab
-    against what is mounted now. USE THIS TOOL when a filesystem or disk is missing, the host
-    did not come back after a reboot, or writes fail with "Read-only file system".
-    Part 1 prints one line per problem, then a summary ('no problems found (N fstab entries
-    checked)' when all is well):
-      NOT MOUNTED       - configured in fstab but not mounted now;
-      READ-ONLY         - configured read-write but mounted read-only: the kernel usually
-                          remounts a filesystem read-only after I/O errors;
-      SWAP NOT ACTIVE / SWAP NOT FOUND - a configured swap is off, or its device is gone.
-    noauto entries are skipped. "(nofail ...)" means the boot did not wait for it.
-    Part 2 is findmnt --verify: would each entry still mount on the NEXT boot (the source
-    device exists, the mount point exists, the type matches the disk)? An entry can be
-    mounted now and still fail then, e.g. after fstab was edited or a disk was replaced.
-    It runs through sudo -n / doas -n when the login user is not root (only root can read
-    the on-disk filesystem type); if that is not allowed, it runs as the login user after a
-    "# not run as root" line. Where findmnt is missing or too old (e.g. Alpine) part 2 says so.
-    To see the whole fstab use get_fstab; for everything mounted now use get_mounts.
-    Mount options in the output can hold secrets (cifs password=, user=name%password).
-    Values that look like secrets (passwords, tokens, keys, credentials in URLs) are replaced
-    by '<redacted>' before the output is returned; the "redaction" field of the result says
-    how many. It is pattern-based: a secret in an unusual form may still be shown, and a
-    harmless value that looks like one may be hidden.
+    fstab against what is mounted: entries not mounted, read-only, swap off, or that would
+    fail on the next boot. For a missing disk, a failed reboot or 'Read-only file system'.
+    Values that look like secrets are redacted.
     """
     cmd = mount_problems_cmd()
-    result = run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+    result = run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
     return redact_secrets_in_result(result, MOUNT_SECRET_PATTERNS)
 
 PRESSURE_CMD = (
@@ -2224,51 +2372,42 @@ PRESSURE_CMD = (
     "cat /proc/pressure/$r 2>/dev/null || echo 'PSI not supported'; done"
 )
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_pressure(
     host: str,
     user: str,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Returns Linux pressure stall information (PSI) for CPU, I/O and memory in one call.
-    USE THIS TOOL to tell which resource the host is short of: unlike load average, it shows
-    how much time tasks actually spent waiting for each resource.
-    'some' = share of time at least one task was stalled, 'full' = all non-idle tasks were stalled
-    at once; avg10/avg60/avg300 are percentages over the last 10, 60 and 300 seconds,
-    total is the cumulative stall time in microseconds.
-    Prints 'PSI not supported' for a resource if the kernel is older than 4.20 or PSI is disabled.
+    Pressure stall information (PSI): how long tasks waited for CPU, I/O and memory.
     """
     cmd = PRESSURE_CMD
-    return run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+    return run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
 
 def vmstat_cmd(samples: int = 5) -> str:
     """vmstat, `samples` reports 1 second apart; the first is the average since boot."""
     return f"vmstat 1 {samples}"
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_vmstat(
     host: str,
     user: str,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Samples system activity for 4 seconds with vmstat (5 reports, 1 second apart): run queue and
-    blocked processes (r, b), memory, swap-in/out (si, so), block I/O (bi, bo), interrupts and
-    context switches (in, cs) and the CPU split (us, sy, id, wa, st).
-    USE THIS TOOL to see what the host is doing right now: swapping, I/O wait, CPU saturation.
-    The FIRST report line is the average since boot - judge the current state by the other four.
+    vmstat over 4 seconds: run queue, swapping, I/O wait, CPU split. The first line is since
+    boot.
     """
     cmd = vmstat_cmd()
-    return run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+    return run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
 
 # ---- get_iostat / get_mpstat: sysstat, or the same numbers computed from /proc ----
 
@@ -2381,35 +2520,27 @@ def iostat_cmd(samples: int, interval: int, proc_dir: str = "/proc", sys_block_d
         f"{shlex.quote(IOSTAT_PROC_AWK)}; fi"
     )
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_iostat(
     host: str,
     user: str,
     samples: int = 3,
     interval: int = 1,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Measures disk I/O and CPU usage with iostat -x -m: `samples` reports, each covering
-    `interval` seconds (the since-boot report is skipped, so every number is current).
-    Per device: reads and writes per second (r/s, w/s), MB/s, average wait per request in ms
-    (r_await, w_await), queue length (aqu-sz) and %util (time the device was busy).
-    USE THIS TOOL when the host is slow and vmstat or get_pressure shows I/O wait, to find
-    which disk is saturated (%util near 100, high await). loop and ram devices are left out.
-    The call takes samples x interval seconds; timeout must be at least that plus 5.
-    Where sysstat is not installed (e.g. Alpine), the output starts with a
-    '# sysstat is not installed' line and the same main columns are computed from
-    /proc/stat and /proc/diskstats (whole disks only, no partitions).
+    Per-disk I/O over samples x interval seconds (iostat -x): r/s, w/s, await, %util. Finds
+    the saturated disk.
     """
     error = sampling_error(samples, interval, timeout)
     if error:
         return {"ok": False, "error": error}
     cmd = iostat_cmd(samples, interval)
-    return run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+    return run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
 
 MPSTAT_SYSSTAT_FILTER = (
     # keeps the banner, one header, the 'all' row of each sample and the whole Average block
@@ -2458,36 +2589,27 @@ def mpstat_cmd(samples: int, interval: int, proc_dir: str = "/proc") -> str:
         f"""printf '%s\\n' "$snaps" | awk {shlex.quote(MPSTAT_PROC_AWK)}; fi"""
     )
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_mpstat(
     host: str,
     user: str,
     samples: int = 3,
     interval: int = 1,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Measures CPU usage PER CORE with mpstat -P ALL: `samples` samples, each covering
-    `interval` seconds. Prints the all-CPU row of each sample, then an Average block with one
-    row per CPU: %usr, %nice, %sys, %iowait, %irq, %soft, %steal, %guest, %gnice, %idle.
-    USE THIS TOOL when total CPU looks fine but the host is slow: a single core at 100%
-    (a single-threaded bottleneck, or interrupts all landing on one core) hides in the
-    totals of top and vmstat. High %steal means the hypervisor gives the VM's CPU time to
-    other VMs - it cannot be fixed from inside the VM.
-    The call takes samples x interval seconds; timeout must be at least that plus 5.
-    Where sysstat is not installed (e.g. Alpine), the output starts with a
-    '# sysstat is not installed' line and the same columns are computed from /proc/stat
-    (samples are numbered instead of timed).
+    Per-core CPU usage over samples x interval seconds (mpstat -P ALL): a core at 100% or
+    high %steal that the totals hide.
     """
     error = sampling_error(samples, interval, timeout)
     if error:
         return {"ok": False, "error": error}
     cmd = mpstat_cmd(samples, interval)
-    return run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+    return run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
 
 BUSYBOX_TOP_HEADER = "# BusyBox: top -b -n 1"
 # captured, not piped, so that a failing top is noticed; with the header line it is 30 lines
@@ -2498,34 +2620,25 @@ BUSYBOX_TOP_CMD = (
 # every sample of procps top starts with a "top - ..." line; keep the second sample only
 TOP_SECOND_SAMPLE_FILTER = "awk '/^top -/{n++} n==2' | head -n 30"
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_top(
     host: str,
     user: str,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Collects top's snapshot from a remote Linux host via SSH (top -b -n 2 -d 1 -c -w 512).
-    Takes two samples 1 second apart and returns the second one, so CPU usage is the current one
-    (the first sample of top shows averages since boot). The output is cut to the first 30 lines:
-    the summary and the top CPU consumers.
-    On BusyBox hosts (Alpine), where top has no -c / -w, the output is plain `top -b -n 1`,
-    cut to 30 lines too: its first line starts with '# BusyBox' and the columns differ.
-    Process command lines can hold secrets (--password=..., URLs with credentials).
-    Values that look like secrets (passwords, tokens, keys, credentials in URLs) are replaced
-    by '<redacted>' before the output is returned; the "redaction" field of the result says
-    how many. It is pattern-based: a secret in an unusual form may still be shown, and a
-    harmless value that looks like one may be hidden.
+    A top snapshot: current CPU usage, first 30 lines. Values that look like secrets are
+    redacted.
     """
     cmd = busybox_fallback(
         "top -b -n 2 -d 1 -c -w 512", "top", BUSYBOX_TOP_CMD,
         output_filter=TOP_SECOND_SAMPLE_FILTER,
     )
-    result = run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+    result = run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
     return redact_secrets_in_result(result)
 
 CPU_INFO_NO_LSCPU_HEADER = "# lscpu is not installed: summary of /proc/cpuinfo"
@@ -2571,32 +2684,24 @@ def cpu_info_cmd(include_flags: bool, cpuinfo_path: str = CPUINFO_PATH) -> str:
         f"{CPU_MHZ_SUMMARY} {cpuinfo}"
     )
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_cpu_info(
     host: str,
     user: str,
     include_flags: bool = False,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Describes the CPUs of a remote Linux host via SSH (lscpu): architecture, model name,
-    number of CPUs, sockets, cores and threads per core, caches, NUMA nodes, hypervisor
-    and CPU vulnerability mitigations. The last line gives the current frequency
-    ('CPU MHz now (/proc/cpuinfo): min, average, max over N CPUs'); it is missing on
-    hosts that do not report it (most ARM).
-    The CPU flags (avx2, aes, ...) are left out unless include_flags=True: the line is long.
-    Where lscpu is not installed (e.g. Alpine), the output starts with a
-    '# lscpu is not installed' line and lists the distinct model lines of /proc/cpuinfo
-    (model name, cache size, cpu cores, ...) instead, with the field names of /proc/cpuinfo.
+    CPU model, cores, caches, NUMA, hypervisor and vulnerability mitigations (lscpu).
     """
     if not isinstance(include_flags, bool):
         return {"ok": False, "error": "Invalid value of include_flags, should be Boolean"}
     cmd = cpu_info_cmd(include_flags)
-    return run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+    return run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
 
 LSBLK_NO_UTIL_LINUX_HEADER = (
     "# lsblk (util-linux) is not installed: block devices from /sys/block, "
@@ -2661,27 +2766,21 @@ def lsblk_cmd(sys_block_dir: str = "/sys/block", proc_dir: str = "/proc") -> str
         f"{{ {sysfs_rows}; }} | LC_ALL=C awk {awk_vars} {shlex.quote(LSBLK_SYSFS_AWK)}; fi"
     )
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_lsblk(
     host: str,
     user: str,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Lists the block devices of a remote Linux host via SSH (lsblk): disks, their partitions,
-    loop and device-mapper (LVM, LUKS) devices, with MAJ:MIN, removable (RM), size,
-    read-only (RO), type and mount points ([SWAP] for swap).
-    Where lsblk is not installed (e.g. Alpine), the output starts with a
-    '# lsblk (util-linux) is not installed' line and lists the same columns read from
-    /sys/block, /proc/mounts and /proc/swaps; device-mapper devices are listed by their
-    dm name and not nested under the disks they are built on.
+    Block devices: disks, partitions, LVM and LUKS, sizes and mount points (lsblk).
     """
     cmd = lsblk_cmd()
-    return run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+    return run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
 
 LSPCI_NO_PCIUTILS_HEADER = (
     "# lspci (pciutils) is not installed: devices from /sys/bus/pci/devices, "
@@ -2732,29 +2831,21 @@ def lspci_cmd(sysfs_dir: str = PCI_SYSFS_DIR) -> str:
         f"else echo {shlex.quote(LSPCI_NO_PCIUTILS_HEADER)}; {sysfs_list}; fi"
     )
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_lspci(
     host: str,
     user: str,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Lists the PCI devices of a remote Linux host via SSH (lspci -nnk): network, storage and
-    display controllers, bridges, GPUs and accelerators, each with its class, its
-    [vendor:device] IDs and the kernel driver in use (and the kernel modules that could drive it).
-    A device with no 'Kernel driver in use' line has no driver bound.
-    Where pciutils is not installed (e.g. Alpine), the output starts with a
-    '# lspci (pciutils) is not installed' line and lists one line per device from
-    /sys/bus/pci/devices: slot, class [code], [vendor:device] IDs, subsystem IDs and driver
-    ('none' if no driver is bound), without vendor or device names.
-    A host with no PCI bus (some VMs) gets a 'no PCI devices' line.
+    PCI devices with vendor:device IDs and the kernel driver bound (lspci -nnk).
     """
     cmd = lspci_cmd()
-    return run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+    return run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
 
 LSUSB_NO_USBUTILS_HEADER = (
     "# lsusb (usbutils) is not installed: devices from /sys/bus/usb/devices, "
@@ -2794,68 +2885,56 @@ def lsusb_cmd(sysfs_dir: str = USB_SYSFS_DIR) -> str:
         f"else echo {shlex.quote(LSUSB_NO_USBUTILS_HEADER)}; {sysfs_list}; fi"
     )
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_lsusb(
     host: str,
     user: str,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Lists the USB devices of a remote Linux host via SSH: `lsusb` (bus, device number,
-    [vendor:product] ID and name of each device, root hubs included), then `lsusb -t`
-    (the device tree: which port each device is on, its class, the driver bound to each
-    interface, e.g. usbhid, usb-storage, uas, and the speed).
-    Where usbutils is not installed (e.g. Alpine), the output starts with a
-    '# lsusb (usbutils) is not installed' line and lists one line per device from
-    /sys/bus/usb/devices: bus, device number, ID, the manufacturer and product names the
-    device reports, its speed and the drivers of its interfaces ('none' if none is bound).
-    Serial numbers are not shown. A host with no USB controller gets a 'no USB devices' line.
+    USB devices and the drivers bound to them (lsusb, lsusb -t).
     """
     cmd = lsusb_cmd()
-    return run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+    return run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_docker_ps_all(
     host: str,
     user: str,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Collects docker ps --all output from a remote Linux host via SSH
-    When the login user cannot reach the docker daemon (not root, not in the docker group),
-    the command is run through passwordless sudo or doas (sudo -n / doas -n).
+    All docker containers, stopped ones too (docker ps --all).
     """
     cmd = docker_cmd("ps --all")
-    return run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+    return run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_docker_images(
     host: str,
     user: str,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Collects docker images --digests output (repository, tag, digest, image ID, age, size) from a remote Linux host via SSH
-    When the login user cannot reach the docker daemon (not root, not in the docker group),
-    the command is run through passwordless sudo or doas (sudo -n / doas -n).
+    Docker images with tags, digests and sizes.
     """
     # No -a: it only adds untagged intermediate build layers, which are noise for diagnostics
     cmd = docker_cmd("images --digests")
-    return run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+    return run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_docker_logs(
     container: str,
     host: str,
@@ -2863,24 +2942,14 @@ def get_docker_logs(
     lines: int = 200,
     since: Optional[str] = None,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Gets the last `lines` log lines (stdout and stderr merged) of a SPECIFIC docker container,
-    given by name or ID, from a remote Linux host via SSH. Works for stopped containers too.
-    Use get_docker_ps_all first to find container names.
-    Optional since limits them to a time window: '30 min ago', '2 hours ago', '30m', '1h30m'
-    or 'YYYY-MM-DD HH:MM:SS' ('today' and 'yesterday' are not supported here).
-    When the login user cannot reach the docker daemon (not root, not in the docker group),
-    the command is run through passwordless sudo or doas (sudo -n / doas -n).
-    Log lines can hold secrets.
-    Values that look like secrets (passwords, tokens, keys, credentials in URLs) are replaced
-    by '<redacted>' before the output is returned; the "redaction" field of the result says
-    how many. It is pattern-based: a secret in an unusual form may still be shown, and a
-    harmless value that looks like one may be hidden.
+    The last `lines` log lines of one docker container (name or ID). Values that look like
+    secrets are redacted.
     """
     if not is_valid_container_ref(container):
         return {"ok": False, "error": CONTAINER_ERROR}
@@ -2895,27 +2964,24 @@ def get_docker_logs(
         cmd += f" --since {shlex.quote(safe_since)}"
     # docker replays the container's stderr on stderr; merge to keep the lines in order
     cmd += f" {shlex.quote(container)} 2>&1"
-    result = run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+    result = run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
     return redact_secrets_in_result(result)
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_docker_stats(
     host: str,
     user: str,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Collects a one-shot docker stats snapshot from a remote Linux host via SSH:
-    CPU %, memory usage/limit, network and block I/O, PIDs for every RUNNING container.
-    When the login user cannot reach the docker daemon (not root, not in the docker group),
-    the command is run through passwordless sudo or doas (sudo -n / doas -n).
+    CPU, memory, network and block I/O of running docker containers (docker stats).
     """
     cmd = docker_cmd("stats --no-stream")
-    return run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+    return run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
 
 # Curated on purpose: a full `docker inspect` dumps .Config.Env, where secrets usually live.
 DOCKER_INSPECT_FORMAT = """Name: {{.Name}}
@@ -2936,29 +3002,21 @@ Ports: {{json .NetworkSettings.Ports}}
 Mounts: {{json .Mounts}}
 LogDriver: {{.HostConfig.LogConfig.Type}}"""
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_docker_inspect(
     container: str,
     host: str,
     user: str,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Inspects a SPECIFIC docker container, given by name or ID, on a remote Linux host via SSH.
-    Returns a curated subset of docker inspect: image, entrypoint/cmd, state (status, exit code,
-    OOMKilled, start/finish time, health check log), restart count and policy, memory/CPU limits,
-    networks, ports, mounts and log driver. Environment variables are NOT returned.
-    When the login user cannot reach the docker daemon (not root, not in the docker group),
-    the command is run through passwordless sudo or doas (sudo -n / doas -n).
-    The entrypoint/cmd can hold secrets.
-    Values that look like secrets (passwords, tokens, keys, credentials in URLs) are replaced
-    by '<redacted>' before the output is returned; the "redaction" field of the result says
-    how many. It is pattern-based: a secret in an unusual form may still be shown, and a
-    harmless value that looks like one may be hidden.
+    Key fields of docker inspect for one container: image, cmd, state, exit code, OOMKilled,
+    health, restarts, limits, ports, mounts. No environment. Values that look like secrets
+    are redacted.
     """
     if not is_valid_container_ref(container):
         return {"ok": False, "error": CONTAINER_ERROR}
@@ -2967,12 +3025,12 @@ def get_docker_inspect(
         f"inspect --type container --format {shlex.quote(DOCKER_INSPECT_FORMAT)} "
         f"{shlex.quote(container)}"
     )
-    result = run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+    result = run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
     return redact_secrets_in_result(result)
 
 # ---- Kubernetes: kubectl (cluster level) ----
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_kubectl_logs(
     pod: str,
     host: str,
@@ -2983,23 +3041,14 @@ def get_kubectl_logs(
     lines: int = 200,
     since: Optional[str] = None,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Gets the last `lines` log lines of a SPECIFIC kubernetes pod (kubectl logs) by running
-    kubectl on a remote Linux host via SSH. kubectl must be configured for the SSH user there.
-    container selects a container in a multi-container pod.
-    previous=True returns logs of the previous, crashed instance - use it for CrashLoopBackOff.
-    Optional since limits them to a time window: '30 min ago', '2 hours ago', '30m', '1h30m'
-    or an absolute UTC time 'YYYY-MM-DDTHH:MM:SSZ'.
-    Log lines can hold secrets.
-    Values that look like secrets (passwords, tokens, keys, credentials in URLs) are replaced
-    by '<redacted>' before the output is returned; the "redaction" field of the result says
-    how many. It is pattern-based: a secret in an unusual form may still be shown, and a
-    harmless value that looks like one may be hidden.
+    The last `lines` log lines of one pod (kubectl logs); previous=True for the crashed
+    instance (CrashLoopBackOff). Values that look like secrets are redacted.
     """
     if not is_valid_dns_subdomain(pod):
         return {"ok": False, "error": K8S_NAME_ERROR}
@@ -3026,9 +3075,9 @@ def get_kubectl_logs(
         cmd += f" {flag}={shlex.quote(safe_since)}"
     cmd += f" {shlex.quote(pod)}"
     return redact_secrets_in_result(
-        run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey))
+        run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey))
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_kubectl_describe(
     resource_type: str,
     name: str,
@@ -3036,26 +3085,15 @@ def get_kubectl_describe(
     user: str,
     namespace: str = "default",
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Describes a SPECIFIC kubernetes resource (kubectl describe) by running kubectl on a remote
-    Linux host via SSH: status, conditions, containers and its recent events.
-    kubectl must be configured for the SSH user there.
-    resource_type is one of: pod, node, namespace, deployment, statefulset, daemonset, replicaset,
-    job, cronjob, service, endpoints, ingress, networkpolicy, persistentvolumeclaim, persistentvolume,
-    storageclass, horizontalpodautoscaler, poddisruptionbudget (plural and short names like
-    'po', 'deploy', 'svc' work too). Secrets and configmaps are NOT available.
-    namespace is ignored for cluster-scoped resources (node, namespace, persistentvolume, storageclass).
-    Every literal environment value (Environment: blocks of pods and pod templates) is
-    replaced by '<redacted>', the variable names are kept; references to a secret, config map
-    or field are shown as they are, since they hold no value. In the rest of the output (Command,
-    Args) values that look like secrets are replaced the same way; that part is pattern-based:
-    a secret in an unusual form may still be shown, and a harmless value may be hidden.
-    The "redaction" field of the result says how many values were replaced.
+    kubectl describe of one resource (pod, node, deployment, service, ...; not secrets or
+    configmaps): status, conditions, events. Environment values and values that look like
+    secrets are redacted.
     """
     safe_type = normalize_k8s_resource_type(resource_type)
     if safe_type is None:
@@ -3066,10 +3104,10 @@ def get_kubectl_describe(
         return {"ok": False, "error": K8S_NAMESPACE_ERROR}
 
     cmd = f"kubectl describe {safe_type} {shlex.quote(name)} --namespace={shlex.quote(namespace)}"
-    result = run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+    result = run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
     return redact_secrets_in_result(result, redactor=redact_k8s_describe)
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_kubectl_events(
     host: str,
     user: str,
@@ -3077,23 +3115,14 @@ def get_kubectl_events(
     warnings_only: bool = False,
     lines: int = 200,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Gets the most recent `lines` kubernetes events (kubectl get events), oldest first, below the
-    column header, by running
-    kubectl on a remote Linux host via SSH. kubectl must be configured for the SSH user there.
-    USE THIS TOOL FIRST when you don't know what is wrong in a cluster.
-    Events of ALL namespaces are returned unless namespace is given.
-    warnings_only=True keeps only events of type Warning (FailedScheduling, BackOff, Unhealthy...).
-    Event messages can hold secrets (the output of a failed probe, an image URL).
-    Values that look like secrets (passwords, tokens, keys, credentials in URLs) are replaced
-    by '<redacted>' before the output is returned; the "redaction" field of the result says
-    how many. It is pattern-based: a secret in an unusual form may still be shown, and a
-    harmless value that looks like one may be hidden.
+    Recent kubernetes events, all namespaces unless namespace is given. Call first when you
+    don't know what is wrong in a cluster. Values that look like secrets are redacted.
     """
     if namespace is not None and not is_valid_dns_label(namespace):
         return {"ok": False, "error": K8S_NAMESPACE_ERROR}
@@ -3108,64 +3137,59 @@ def get_kubectl_events(
         cmd += " --field-selector=type=Warning"
     cmd = tail_keeping_header(cmd, lines)
     return redact_secrets_in_result(
-        run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey))
+        run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey))
 
 # ---- Kubernetes: crictl (node level) ----
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_crictl_ps(
     host: str,
     user: str,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Collects crictl ps --all output (all CRI containers on a kubernetes node, including exited ones:
-    container ID, image, state, name, attempt, pod) from a remote Linux host via SSH.
-    Usually requires root.
+    All CRI containers on a kubernetes node, exited ones too (crictl ps --all).
     """
     cmd = "crictl ps --all"
-    return run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+    return run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_crictl_images(
     host: str,
     user: str,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Collects crictl images output (image, tag, image ID, size of images present in the CRI runtime
-    of a kubernetes node) from a remote Linux host via SSH. Usually requires root.
+    Images in the node's CRI runtime (crictl images).
     """
     cmd = "crictl images"
-    return run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+    return run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_crictl_imagefsinfo(
     host: str,
     user: str,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Collects crictl imagefsinfo output (mountpoint, used bytes and inodes of the CRI image
-    filesystem of a kubernetes node) from a remote Linux host via SSH.
-    USE THIS TOOL to investigate image garbage collection and DiskPressure. Usually requires root.
+    Usage of the CRI image filesystem (crictl imagefsinfo), for DiskPressure.
     """
     cmd = "crictl imagefsinfo"
-    return run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+    return run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_crictl_logs(
     container_id: str,
     host: str,
@@ -3173,22 +3197,14 @@ def get_crictl_logs(
     lines: int = 200,
     since: Optional[str] = None,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Gets the last `lines` log lines (stdout and stderr merged) of a SPECIFIC CRI container on a
-    kubernetes node from a remote Linux host via SSH. Works when the API server is down.
-    Use get_crictl_ps first to find the container ID. Usually requires root.
-    Optional since limits them to a time window: '30 min ago', '2 hours ago', '30m', '1h30m'
-    or an absolute UTC time 'YYYY-MM-DDTHH:MM:SSZ'.
-    Log lines can hold secrets.
-    Values that look like secrets (passwords, tokens, keys, credentials in URLs) are replaced
-    by '<redacted>' before the output is returned; the "redaction" field of the result says
-    how many. It is pattern-based: a secret in an unusual form may still be shown, and a
-    harmless value that looks like one may be hidden.
+    The last `lines` log lines of one CRI container (crictl logs); works with the API server
+    down. Values that look like secrets are redacted.
     """
     if not is_valid_container_id(container_id):
         return {"ok": False, "error": "Invalid container_id, should be 12 to 64 lowercase hex characters"}
@@ -3204,7 +3220,7 @@ def get_crictl_logs(
     # crictl replays the container's stderr on stderr; merge to keep the lines in order
     cmd += f" {shlex.quote(container_id)} 2>&1"
     return redact_secrets_in_result(
-        run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey))
+        run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey))
 
 def redact_env_values(obj: Any) -> Any:
     """Returns a copy of parsed JSON with the values of every 'env' / 'envs' entry replaced
@@ -3245,53 +3261,48 @@ def _redact_env_in_json_stdout(result: Dict[str, Any]) -> Dict[str, Any]:
     data["stdout"] = json.dumps(redact_env_values(parsed), indent=1)
     return result
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_crictl_inspect(
     container_id: str,
     host: str,
     user: str,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Inspects a SPECIFIC CRI container (crictl inspect, JSON) on a kubernetes node from a remote
-    Linux host via SSH: state, exit code and reason, timestamps, image, mounts, log path, pid
-    and the runtime spec. Use get_crictl_ps first to find the container ID. Usually requires root.
-    Values of environment variables are replaced by '<redacted>'; their names are kept.
+    crictl inspect of one container: state, exit reason, image, mounts. Environment values
+    are redacted.
     """
     if not is_valid_container_id(container_id):
         return {"ok": False, "error": "Invalid container_id, should be 12 to 64 lowercase hex characters"}
 
     cmd = f"crictl inspect --output json {shlex.quote(container_id)}"
-    result = run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+    result = run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
     return _redact_env_in_json_stdout(result)
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_crictl_inspect_image(
     image: str,
     host: str,
     user: str,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Inspects a SPECIFIC image (crictl inspecti, JSON) in the CRI runtime of a kubernetes node
-    from a remote Linux host via SSH: repo tags and digests, size, user, entrypoint/cmd, layers.
-    image is an image name ('registry.k8s.io/pause:3.9') or an image ID from get_crictl_images.
-    Usually requires root.
-    Values of environment variables are replaced by '<redacted>'; their names are kept.
+    crictl inspecti of one image: tags, digests, size, entrypoint, layers. Environment
+    values are redacted.
     """
     if not is_valid_image_ref(image):
         return {"ok": False, "error": IMAGE_ERROR}
 
     cmd = f"crictl inspecti --output json {shlex.quote(image)}"
-    result = run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+    result = run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
     return _redact_env_in_json_stdout(result)
 
 # Process names of the cron daemons: Vixie/Debian cron, cronie and BusyBox (crond), fcron, dcron
@@ -3338,30 +3349,22 @@ def crontab_tasks_cmd(proc_dir: str = "/proc") -> str:
     """Builds the get_crontab_tasks command. proc_dir is there for the tests."""
     return f"{cron_daemon_check_cmd(proc_dir)}; {CRONTAB_LIST_CMD}"
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_crontab_tasks(
     host: str,
     user: str,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Collects the crontab of the LOGIN USER (crontab -l) from a remote Linux host via SSH.
-    For the cron jobs of all users and of the system (/etc/crontab, /etc/cron.d) use
-    get_cron_jobs.
-    The first line says whether a cron daemon is running ('# cron daemon: running: cron
-    (pid 612)'): if it is NOT RUNNING, no cron job on the host is executed.
-    A user without a crontab gets '# no crontab for the login user (<user>)', not an error.
-    Values that look like secrets (passwords, tokens, keys, credentials in URLs) are replaced
-    by '<redacted>' before the output is returned; the "redaction" field of the result says
-    how many. It is pattern-based: a secret in an unusual form may still be shown, and a
-    harmless value that looks like one may be hidden.
+    The login user's crontab (crontab -l). All users: get_cron_jobs. Values that look like
+    secrets are redacted.
     """
     cmd = crontab_tasks_cmd()
-    result = run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+    result = run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
     return redact_secrets_in_result(result)
 
 CRON_JOBS_MAX_LINES_PER_FILE = 200
@@ -3419,37 +3422,23 @@ def cron_jobs_cmd(root: str = "", proc_dir: str = "/proc") -> str:
         f"{as_root_or_plain(f'sh -c {shlex.quote(script)}', CRON_JOBS_PLAIN_NOTE)}"
     )
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_cron_jobs(
     host: str,
     user: str,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Lists ALL cron jobs of a remote Linux host via SSH: /etc/crontab, /etc/anacrontab,
-    /etc/cron.d/*, the crontab of every user (/var/spool/cron/crontabs, /var/spool/cron or
-    /etc/crontabs, depending on the distribution) and the scripts in the run-parts
-    directories (/etc/cron.daily, ..., /etc/periodic/* on Alpine; names only).
-    USE THIS TOOL to find what runs on a schedule, e.g. a job that fills the disk, loads the
-    CPU at night or should run but does not. For the login user's crontab alone use
-    get_crontab_tasks; systemd timers are get_systemd_list_timers.
-    The first line says whether a cron daemon is running: if it is NOT RUNNING, none of the
-    jobs listed is executed. Each file starts with a '# <path>' or '# user crontab: <user>'
-    line; comments and blank lines are left out, at most 200 lines per file.
-    User crontabs are readable by root only, so the listing runs through sudo -n / doas -n
-    when the login user is not root; if that is not allowed, it runs as the login user after
-    a '# not run as root' line and shows only what that user can read.
-    Values that look like secrets (passwords, tokens, keys, credentials in URLs) are replaced
-    by '<redacted>' before the output is returned; the "redaction" field of the result says
-    how many. It is pattern-based: a secret in an unusual form may still be shown, and a
-    harmless value that looks like one may be hidden.
+    Every cron job (system crontabs, run-parts scripts, user crontabs): as root for every
+    user, else only what the login user can read. Timers: get_systemd_list_timers. Values
+    that look like secrets are redacted.
     """
     cmd = cron_jobs_cmd()
-    result = run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+    result = run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
     return redact_secrets_in_result(result)
 
 LISTENING_SOCKETS_PLAIN_NOTE = (
@@ -3465,26 +3454,21 @@ LISTENING_SOCKETS_CMD = (
     "else echo 'neither ss nor netstat is installed on this host' >&2; exit 127; fi"
 )
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_listening_sockets(
     host: str,
     user: str,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Collects ss -tulpn output (open ports and sockets) from a remote Linux host via SSH.
-    If ss is not installed (e.g. Alpine), falls back to netstat -tulnp; the output then
-    starts with a "# ss is not installed: netstat -tulnp" line and has netstat's columns.
-    If the login user is not root, runs through sudo -n / doas -n to get the process
-    names of all sockets; if that is not allowed, runs as the login user and says so in
-    a "# not run as root" line (process names are then shown only for its own sockets).
+    Listening TCP and UDP ports with their processes (ss -tulpn).
     """
     cmd = LISTENING_SOCKETS_CMD
-    return run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+    return run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
 
 SOCKET_SUMMARY_TOP_MAX = 200
 # netstat state names (ESTABLISHED, TIME_WAIT, FIN_WAIT1, ...) as ss prints them.
@@ -3600,41 +3584,25 @@ def socket_summary_cmd(top: int) -> str:
         f"{{ {rows}; }} | awk -v top={top} {shlex.quote(SOCKET_SUMMARY_AWK)}"
     )
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_socket_summary(
     host: str,
     user: str,
     top: int = 20,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Summarizes the TCP connections of a remote Linux host via SSH, as counts, so the output
-    stays small however many sockets the host has. Use it for connection leaks (many
-    CLOSE-WAIT on one process), ephemeral port exhaustion (thousands of TIME-WAIT), a dead
-    upstream (SYN-SENT to one peer), SYN floods (SYN-RECV on a listening port), a full
-    connection pool (ESTAB count to a DB port) or who is hammering the host (top peers).
-    Sections:
-    1. '== ss -s': kernel totals per protocol (TCP, UDP, RAW) and TCP state counters.
-    2. TCP sockets counted by state (LISTEN, ESTAB, TIME-WAIT, ...).
-    3. Connections counted by state, direction, port and process, top `top` groups. 'in' means
-       the local port is a listening port (shown as ':PORT'); 'out' shows the peer address:port.
-       Listening sockets themselves are only counted: see get_listening_sockets.
-    4. Peer addresses of ESTAB connections, top `top`.
-    top: how many rows sections 3 and 4 show, 1-200 (default 20).
-    Where ss is not installed (e.g. Alpine), counts netstat -tanp instead, after a
-    '# ss is not installed' line, and section 1 is missing.
-    If the login user is not root, runs through sudo -n / doas -n to get the process names of
-    all sockets; if that is not allowed, runs as the login user after a '# not run as root'
-    line (other users' sockets then show process '-').
+    TCP connections counted by state, port, process and peer: leaks (CLOSE-WAIT), port
+    exhaustion (TIME-WAIT), dead upstreams (SYN-SENT), floods, full pools.
     """
     if isinstance(top, bool) or not isinstance(top, int) or not 1 <= top <= SOCKET_SUMMARY_TOP_MAX:
         return {"ok": False, "error": f"Invalid value of top, should be an integer from 1 to {SOCKET_SUMMARY_TOP_MAX}"}
     cmd = socket_summary_cmd(top)
-    return run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+    return run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
 
 TCP_CONNECTIONS_NO_SS_NOTE = "# ss is not installed: netstat -tanp"
 # the state parameter of get_tcp_connections (ss state names) -> the State column of ss
@@ -3644,6 +3612,12 @@ TCP_STATES = {
     "close-wait": "CLOSE-WAIT", "last-ack": "LAST-ACK", "closing": "CLOSING", "listening": "LISTEN",
 }
 TCP_STATE_ERROR = "Invalid value of state, should be one of: all, " + ", ".join(TCP_STATES)
+# "all" and the keys of TCP_STATES (a test keeps the two the same)
+TcpState = Annotated[
+    Literal["all", "established", "syn-sent", "syn-recv", "fin-wait-1", "fin-wait-2", "time-wait",
+            "close-wait", "last-ack", "closing", "listening"],
+    BeforeValidator(lowercase_enum_value),
+]
 TCP_CONNECTIONS_DEFAULT_LINES = 200
 # Keeps the rows of `ss -tanp` / `netstat -tanp` in the given state (ss name, "" for all)
 # whose local or peer port is the given one ("" for any), the header and the first `lines`
@@ -3689,35 +3663,22 @@ def tcp_connections_cmd(state: Optional[str], tcp_port: Optional[int], lines: in
         f"{{ {tcp_sockets_cmd(TCP_CONNECTIONS_NO_SS_NOTE)}; }} | awk {awk_vars} {shlex.quote(TCP_CONNECTIONS_AWK)}"
     )
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_tcp_connections(
     host: str,
     user: str,
-    state: Optional[str] = None,
+    state: Optional[TcpState] = None,
     tcp_port: Optional[int] = None,
     lines: int = TCP_CONNECTIONS_DEFAULT_LINES,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Lists individual TCP sockets of a remote Linux host via SSH (raw ss -tanp lines: state,
-    queues, local and peer address:port, process), filtered and capped on the host. Use it to
-    drill into what get_socket_summary counted: which clients hold the CLOSE-WAIT connections,
-    which peer the SYN-SENT ones wait for, which ephemeral ports are in TIME-WAIT.
-    state: one of established, syn-sent, syn-recv, fin-wait-1, fin-wait-2, time-wait,
-    close-wait, last-ack, closing, listening, or all / None (default: every state).
-    tcp_port: only sockets whose local OR peer port is this one (1-65535; default: any).
-    lines: at most this many sockets, 1-1000 (default 200); the header line is kept, and a
-    last '# showing the first N of M matching sockets' line says when more matched.
-    A '# no TCP socket matches' line means nothing matched the filter.
-    Where ss is not installed (e.g. Alpine), the lines are netstat -tanp's, after a
-    '# ss is not installed' line; state still takes the ss names.
-    If the login user is not root, runs through sudo -n / doas -n to get the process names of
-    all sockets; if that is not allowed, runs as the login user after a '# not run as root'
-    line (other users' sockets then show no process).
+    Individual TCP sockets (ss -tanp), filtered by state and tcp_port (local or peer): who
+    holds what get_socket_summary counted.
     """
     if state is not None and not isinstance(state, str):
         return {"ok": False, "error": TCP_STATE_ERROR}
@@ -3730,86 +3691,75 @@ def get_tcp_connections(
     if not is_valid_lines(lines):
         return {"ok": False, "error": LINES_ERROR}
     cmd = tcp_connections_cmd(state.lower() if state else None, tcp_port, lines)
-    return run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+    return run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
 
 # Step 1, the only part that needs root: for every process whose /proc entry can be read,
 # a "P <pid> <name> <executable>" line and an "F <file>" line per file it has mapped as
 # executable code (its shared libraries). Kernel threads have no executable and are skipped,
-# as is a process that exits half-way. A file replaced by an upgrade is shown without the
-# kernel's " (deleted)" mark: the process still runs the old code, under the same path.
-PROCESS_FILES_PROC_SCRIPT = r"""for d in /proc/[0-9]*; do
+# as is a process that exits half-way. A file replaced or deleted after the process loaded it
+# (an upgrade) has the kernel's " (deleted)" mark; it is moved to a last column "deleted",
+# so the path stays clean for the package lookup: the process still runs the old code and
+# needs a restart. Files only opened (logs, data, sockets: /proc/<pid>/fd) are not read.
+PROCESS_EXECUTABLE_FILES_PROC_SCRIPT = r"""for d in /proc/[0-9]*; do
 exe=$(readlink "$d/exe" 2>/dev/null) && [ -n "$exe" ] || continue
 read -r comm 2>/dev/null < "$d/comm" || continue
-files=$(awk '$2 ~ /x/ && index($0, "/") { p = substr($0, index($0, "/")); sub(/ \(deleted\)$/, "", p); if (!seen[p]++) print "F\t" p }' "$d/maps" 2>/dev/null) || continue
-printf 'P\t%s\t%s\t%s\n' "${d#/proc/}" "$comm" "${exe% (deleted)}"
+files=$(awk '$2 ~ /x/ && index($0, "/") { p = substr($0, index($0, "/")); m = (sub(/ \(deleted\)$/, "", p) ? "\tdeleted" : ""); if (!seen[p m]++) print "F\t" p m }' "$d/maps" 2>/dev/null) || continue
+printf 'P\t%s\t%s\t%s' "${d#/proc/}" "$comm" "${exe% (deleted)}"
+case $exe in *' (deleted)') printf '\tdeleted' ;; esac
+printf '\n'
 [ -z "$files" ] || printf '%s\n' "$files"
 done"""
-PROCESS_FILES_PLAIN_NOTE = (
+PROCESS_EXECUTABLE_FILES_PLAIN_NOTE = (
     "# not run as root (no sudo -n / doas -n access): "
     "only the login user's own processes are listed"
 )
 # Step 2: every distinct file of step 1, in both spellings of a merged /usr (the kernel
 # says /usr/lib/x where the package database may say /lib/x, or the other way round).
-PROCESS_FILES_PATHS = (
+PROCESS_EXECUTABLE_FILES_PATHS = (
     r"""awk -F'\t' '{ p = ($1 == "P") ? $4 : $2 } p == "" || seen[p]++ { next } { print p } """
     r"""p ~ /^\/usr\/(s?bin|lib[^\/]*)\// { print substr(p, 5) } """
     r"""p ~ /^\/(s?bin|lib[^\/]*)\// { print "/usr" p }'"""
 )
 # Keeps the "package<TAB>file" lines (after the "#" line) whose file is in the list before it.
-PROCESS_FILES_OWNED = r"""awk -F'\t' '!listed { if ($0 == "#") listed = 1; else want[$0]; next } $2 in want'"""
+PROCESS_EXECUTABLE_FILES_OWNED = r"""awk -F'\t' '!listed { if ($0 == "#") listed = 1; else want[$0]; next } $2 in want'"""
 # apk has no fast "who owns these files": the installed database lists them per package
 # (P: package, F: directory, R: file name).
 APK_DB_FILES = (
     """awk '/^P:/ { p = substr($0, 3) } /^F:/ { d = substr($0, 3) } """
     f"""/^R:/ {{ print p "\\t/" d "/" substr($0, 3) }}' {APK_DB_PATH}"""
 )
-PROCESS_FILES_CMD = (
-    f"PROC={shlex.quote(PROCESS_FILES_PROC_SCRIPT)}; "
-    f"""out=$({as_root_or_plain('sh -c "$PROC"', PROCESS_FILES_PLAIN_NOTE)}) || exit; """
+PROCESS_EXECUTABLE_FILES_CMD = (
+    f"PROC={shlex.quote(PROCESS_EXECUTABLE_FILES_PROC_SCRIPT)}; "
+    f"""out=$({as_root_or_plain('sh -c "$PROC"', PROCESS_EXECUTABLE_FILES_PLAIN_NOTE)}) || exit; """
     """printf '%s\\n' "$out"; """
-    f"""paths=$(printf '%s\\n' "$out" | {PROCESS_FILES_PATHS}); """
+    f"""paths=$(printf '%s\\n' "$out" | {PROCESS_EXECUTABLE_FILES_PATHS}); """
     # dpkg-query -S exits 1 when one of the files has no owner; the others are still printed
     "if command -v dpkg-query >/dev/null 2>&1; then echo '# owners: dpkg-query -S'; "
     """printf '%s\\n' "$paths" | xargs -d '\\n' dpkg-query -S 2>/dev/null; true; """
     "elif command -v rpm >/dev/null 2>&1; then echo '# owners: package, file'; "
     """{ printf '%s\\n#\\n' "$paths"; rpm -qa --qf '[%{=NAME}\\t%{FILENAMES}\\n]'; } | """
-    f"{PROCESS_FILES_OWNED}; "
+    f"{PROCESS_EXECUTABLE_FILES_OWNED}; "
     f"elif [ -r {APK_DB_PATH} ]; then echo '# owners: package, file'; "
-    f"""{{ printf '%s\\n#\\n' "$paths"; {APK_DB_FILES}; }} | {PROCESS_FILES_OWNED}; """
+    f"""{{ printf '%s\\n#\\n' "$paths"; {APK_DB_FILES}; }} | {PROCESS_EXECUTABLE_FILES_OWNED}; """
     "else echo '# owners: unknown (no dpkg, rpm or apk package database)'; fi"
 )
 
-@mcp.tool()
-def get_process_files(
+@mcp.tool(annotations=READ_ONLY)
+def get_process_executable_files(
     host: str,
     user: str,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Shows which packages' code every running process executes on a remote Linux host via
-    SSH: its executable, the shared libraries it has loaded, and the package that owns each
-    of those files. USE THIS TOOL to find which services really use a library (e.g. is the
-    vulnerable libssl loaded by anything that listens on the network?) and which processes
-    still run a binary or library that was replaced by an upgrade and need a restart.
-    Combine the pids with get_listening_sockets.
-    The output has two parts, tab-separated:
-    1. Per process a line "P <pid> <name> <executable>", followed by one line "F <file>"
-       for every file it has mapped as executable code (read from /proc/<pid>/maps).
-    2. After a line starting with "# owners": the package of each of those files.
-       rpm and apk: "<package> <file>". dpkg: "<package>[:arch][, <package>...]: <file>",
-       as printed by dpkg-query -S. A file missing here belongs to no package. With a merged
-       /usr a file may be listed as /lib/... or /bin/... where part 1 says /usr/lib/... or
-       /usr/bin/..., or the other way round.
-    If the login user is not root, part 1 runs through sudo -n / doas -n to see all
-    processes; if that is not allowed, it runs as the login user and says so in a
-    "# not run as root" first line (only that user's own processes are then listed).
+    The executable and libraries of every process, with their packages: who loads a library,
+    and who needs a restart after an upgrade ('deleted'). Open files: get_open_files.
     """
-    cmd = PROCESS_FILES_CMD
-    return run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+    cmd = PROCESS_EXECUTABLE_FILES_CMD
+    return run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
 
 # A process name is matched against /proc/<pid>/comm: what ps shows as COMM, at most 15
 # characters (the kernel cuts longer names: systemd-journald is "systemd-journal"). The kernel
@@ -3906,56 +3856,27 @@ PROCESS_INFO_PLAIN_NOTE = (
 def process_info_cmd(pid: Optional[int], name: Optional[str]) -> str:
     """The command of get_process_info. pid and name must have been validated (is_valid_pid,
     process_name_error); they reach the script as its arguments $1 and $2."""
-    script = f'sh -c "$S" sh {shlex.quote("" if pid is None else str(pid))} {shlex.quote(name or "")}'
-    return (
-        f"S={shlex.quote(PROCESS_INFO_SCRIPT)}; {AS_ROOT_PREFIX}"
-        # through sudo/doas first; "not found" (exit 3) is an answer, a refusal is not
-        f'if [ -n "$AS_ROOT" ]; then out=$($AS_ROOT {script} 2>/dev/null); rc=$?; '
-        f'if [ "$rc" -eq 0 ] || [ "$rc" -eq {PROCESS_INFO_NOT_FOUND} ]; then '
-        """printf '%s\\n' "$out"; exit "$rc"; fi; fi; """
-        f"""if [ "$(id -u)" != 0 ]; then echo {shlex.quote(PROCESS_INFO_PLAIN_NOTE)}; fi; {script}"""
+    # through sudo/doas first; "not found" (exit 3) is an answer, a refusal is not
+    return as_root_script_cmd(
+        PROCESS_INFO_SCRIPT, ["" if pid is None else str(pid), name or ""],
+        PROCESS_INFO_PLAIN_NOTE, (0, PROCESS_INFO_NOT_FOUND),
     )
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_process_info(
     host: str,
     user: str,
     pid: Optional[int] = None,
     name: Optional[str] = None,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Details of ONE process on a remote Linux host via SSH, given by pid or by name. Use
-    get_ps_aux_top_cpu_consumers, get_ps_aux_top_mem_consumers or get_top first to find it.
-    Give pid, or name, or both: with both, the process is described only if that PID still
-    has that name (a PID from an earlier call may have been given to another process after
-    a restart). name is matched exactly against the process name (COMM in ps, at most 15
-    characters, e.g. nginx, php-fpm8.2); when several processes have it, the 5 with the
-    lowest PIDs are described.
-    Per process, in sections starting with '#':
-    - ps: PID, PPID, user, state (D = waiting on I/O, Z = zombie), nice, elapsed seconds and
-      start time, %CPU, %MEM, RSS, VSZ, threads, wait channel, command line. On BusyBox
-      (Alpine) fewer columns.
-    - /proc/<pid>/status: state, parent, uids, threads, memory now and at its peak (VmHWM),
-      swap used (VmSwap), context switches (many non-voluntary ones: CPU contention),
-      capabilities, NoNewPrivs, seccomp.
-    - /proc/<pid>/cgroup: the systemd unit or container the process belongs to.
-    - open file descriptors (the count) and /proc/<pid>/limits: compare with Max open files.
-    - /proc/<pid>/oom_score and oom_score_adj: who the OOM killer picks first.
-    - /proc/<pid>/io: bytes read and written (root, or the process owner).
-    The environment of the process is not shown. If the login user is not root, the tool
-    runs through sudo -n / doas -n; if that is not allowed, it runs as the login user after
-    a '# not run as root' line, and open files and I/O of other users' processes are then
-    not readable.
-    Process command lines can hold secrets (--password=..., URLs with credentials).
-    Values that look like secrets (passwords, tokens, keys, credentials in URLs) are replaced
-    by '<redacted>' before the output is returned; the "redaction" field of the result says
-    how many. It is pattern-based: a secret in an unusual form may still be shown, and a
-    harmless value that looks like one may be hidden.
+    One process by pid or name (exact, e.g. nginx): ps, status, cgroup, limits, OOM score,
+    I/O. Values that look like secrets are redacted.
     """
     if pid is None and name is None:
         return {"ok": False, "error": "Give pid, or name, or both"}
@@ -3966,7 +3887,7 @@ def get_process_info(
         if error:
             return {"ok": False, "error": error}
     cmd = process_info_cmd(pid, name)
-    result = run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+    result = run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
     data = result.get("data")
     if isinstance(data, dict) and data.get("exit_code") == PROCESS_INFO_NOT_FOUND and "error" not in result:
         # the script's reason: "no process with PID 123", "PID 123 is 'bash', not 'nginx': ..."
@@ -3974,40 +3895,222 @@ def get_process_info(
         result["error"] = lines[-1] if lines else "Process not found"
     return redact_secrets_in_result(result)
 
-@mcp.tool()
+# ---- get_open_files: /proc/<pid>/fd of every process, like lsof ----
+# See decision_records/get_open_files.md.
+OPEN_FILES_DEFAULT_LINES = 200
+# The exit code of OPEN_FILES_SCRIPT for "no such process" and "the PID has another name",
+# with the reason on stdout: an answer of the root run, not a refusal (as get_process_info)
+OPEN_FILES_NOT_FOUND = 3
+OPEN_FILES_PLAIN_NOTE = (
+    "# not run as root (no sudo -n / doas -n access): "
+    "only the login user's own processes are listed"
+)
+OPEN_FILES_PATH_ERROR = (
+    "Invalid path. Use an absolute path (e.g. '/var/log' or a mount point) without any of "
+    "the characters |&;<>()$`{}"
+)
+# Reads `ls -l` of /proc/<pid>/fd/ directories ("<dir>:" before each when there are several;
+# with one, the pid comes in -v pid) and prints, for the selected processes, an "L" line per
+# open file to list: pid, command, fd, mode (r, w, rw), "deleted" or "-", path. Then "N <number
+# of selected processes>" and, without a path filter, a "C" line counting what is not listed.
+# Without a path filter, only files are listed: not sockets, pipes, anon_inodes, /dev, /proc,
+# /sys or /memfd: (memory, not disk). The path filter comes in ENVIRON["P"]: awk -v would
+# read backslashes in it as escapes.
+OPEN_FILES_SCAN_AWK = r"""
+function pick(p,   f, c) {
+    f = "/proc/" p "/comm"; c = ""
+    if ((getline c < f) <= 0 || c == "") c = "-"
+    close(f); cur = p; comm = c
+    keep = (name == "" || comm == name); if (keep) procs++
+}
+function kind(t) {
+    if (t ~ /^socket:/) return "sockets"
+    if (t ~ /^pipe:/) return "pipes"
+    if (t ~ /^anon_inode:/) return "anon_inodes"
+    if (t ~ /^\/dev\//) return "/dev"
+    if (t !~ /^\// || t ~ /^\/memfd:/ || t ~ /^\/(proc|sys)\//) return "other"
+    return "files"
+}
+BEGIN { P = ENVIRON["P"]; if (pid != "") pick(pid) }
+!index($0, " -> ") && /\/fd\/?:$/ { d = $0; sub(/\/fd\/?:$/, "", d); sub(/.*\//, "", d); pick(d); next }
+keep && index($0, " -> ") {
+    i = index($0, " -> "); t = substr($0, i + 4)
+    n = split(substr($0, 1, i - 1), a, " "); fd = a[n]
+    mode = (substr($1, 2, 1) == "r" ? "r" : "") (substr($1, 3, 1) == "w" ? "w" : "")
+    del = "-"; if (sub(/ \(deleted\)$/, "", t)) del = "deleted"
+    if (P != "") {
+        if (t !~ /^\// || t ~ /^\/memfd:/) next
+        if (P != "/" && t != P && index(t, P "/") != 1) next
+    } else {
+        k = kind(t)
+        if (k != "files") { also[k]++; next }
+    }
+    if (deleted == 1 && del != "deleted") { if (P == "") also["files, not deleted"]++; next }
+    print "L\t" cur "\t" comm "\t" fd "\t" (mode == "" ? "-" : mode) "\t" del "\t" t
+}
+END {
+    print "N\t" procs + 0
+    if (P != "") exit
+    split("files, not deleted|sockets|pipes|anon_inodes|/dev|other", order, "|")
+    for (j = 1; j <= 6; j++) if (order[j] in also) line = line (line == "" ? "" : ", ") also[order[j]] " " order[j]
+    if (line != "") print "C\t# also open, not listed: " line
+}
+"""
+# Reads the listed rows with "size blocks block-size device inode" from stat -L appended, prints
+# the table (at most `lines` rows) and the summary lines. A deleted file held by several
+# processes or descriptors is counted once (device and inode), on the filesystem that
+# /proc/self/mountinfo names for its device.
+OPEN_FILES_REPORT_AWK = r"""
+function human(b) {
+    if (b >= 1073741824) return sprintf("%.1f GiB", b / 1073741824)
+    if (b >= 1048576) return sprintf("%.1f MiB", b / 1048576)
+    if (b >= 1024) return sprintf("%.1f KiB", b / 1024)
+    return b " B"
+}
+BEGIN {
+    while ((getline m < "/proc/self/mountinfo") > 0) { split(m, a, " "); if (!(a[3] in mnt)) mnt[a[3]] = a[5] }
+}
+NF >= 7 {
+    split($7, s, " "); disk = (s[2] == "-") ? "-" : sprintf("%.0f", s[2] * s[3])
+    if (++shown == 1) print "PID\tCOMMAND\tFD\tMODE\tSIZE\tON_DISK\tPATH"
+    if (shown <= lines) print $1 "\t" $2 "\t" $3 "\t" $4 "\t" s[1] "\t" disk "\t" $6 ($5 == "deleted" ? "\tdeleted" : "")
+    if (deleted == 1 && disk != "-" && !((s[4] ":" s[5]) in seen)) { seen[s[4] ":" s[5]]; files++; sum += disk; fs[s[4]] += disk }
+}
+END {
+    if (total == 0) print "# no open file matches"
+    else if (total > lines) print "# showing the first " lines " of " total " matching open files"
+    if (files) {
+        line = "# deleted files still open: " files " (each counted once), " human(sum) " on disk:"
+        sep = " "
+        for (d in fs) {
+            mm = (int(d / 256) % 4096) ":" (d % 256 + int(d / 1048576) * 256)
+            line = line sep ((mm in mnt) ? mnt[mm] : "device " mm) " " human(fs[d]); sep = "; "
+        }
+        print line
+    }
+}
+"""
+# $1 = pid or '', $2 = name or '', $3 = path or '', $4 = 1 for deleted files only, $5 = lines:
+# validated by the tool, passed as arguments, never as code. Only names and sizes are read
+# (ls -l, stat -L), never the contents. With deleted_only every match is sized (to sort by
+# size and total it); otherwise only the rows shown, after sorting by pid and fd.
+OPEN_FILES_SCRIPT = r"""pid=$1; name=$2; path=$3; deleted=$4; lines=$5; notfound=@NOTFOUND@
+LC_ALL=C; export LC_ALL
+tab=$(printf '\t')
+if [ -n "$pid" ]; then
+    [ -d "/proc/$pid" ] || { echo "no process with PID $pid"; exit "$notfound"; }
+    ls "/proc/$pid/fd/" >/dev/null 2>&1 || { echo "cannot read /proc/$pid/fd as $(id -un)"; exit 1; }
+    set -- "/proc/$pid/fd/"
+else
+    set -- /proc/[0-9]*/fd/
+fi
+scan=$(ls -l "$@" 2>/dev/null | P=$path awk -v pid="$pid" -v name="$name" -v deleted="$deleted" '@SCAN@')
+if [ -n "$name" ] && [ "$(printf '%s\n' "$scan" | awk -F'\t' '$1 == "N" { print $2 }')" = 0 ]; then
+    if [ -n "$pid" ]; then echo "PID $pid is not '$name': the process may have exited and its PID been given to another one"
+    else echo "no process named '$name'"; fi
+    exit "$notfound"
+fi
+rows=$(printf '%s\n' "$scan" | awk -F'\t' '$1 == "L" { print substr($0, 3) }')
+total=$(printf '%s\n' "$rows" | grep -c .)
+if [ "$deleted" = 1 ]; then shown=$rows; else shown=$(printf '%s\n' "$rows" | sort -t "$tab" -k1,1n -k3,3n | head -n "$lines"); fi
+printf '%s\n' "$shown" | while IFS=$tab read -r p c fd mode del f; do
+    [ -n "$f" ] || continue
+    s=$(stat -L -c '%s %b %B %d %i' "/proc/$p/fd/$fd" 2>/dev/null) || s='- - - - -'
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$p" "$c" "$fd" "$mode" "$del" "$f" "$s"
+done | if [ "$deleted" = 1 ]; then
+    awk -F'\t' '{ split($7, s, " "); print sprintf("%.0f", (s[2] == "-") ? 0 : s[2] * s[3]) "\t" $0 }' | sort -t "$tab" -k1,1nr -k2,2n -k4,4n | cut -f2-
+else cat; fi | awk -F'\t' -v deleted="$deleted" -v lines="$lines" -v total="$total" '@REPORT@'
+printf '%s\n' "$scan" | awk -F'\t' '$1 == "C" { print substr($0, 3) }'
+""".replace("@NOTFOUND@", str(OPEN_FILES_NOT_FOUND)).replace(
+    "@SCAN@", OPEN_FILES_SCAN_AWK.strip()).replace("@REPORT@", OPEN_FILES_REPORT_AWK.strip())
+
+def open_files_cmd(
+    pid: Optional[int], name: Optional[str], path: Optional[str], deleted_only: bool, lines: int,
+) -> str:
+    """The command of get_open_files. Every value must have been validated by the tool; they
+    reach OPEN_FILES_SCRIPT as its arguments $1-$5."""
+    args = ["" if pid is None else str(pid), name or "", path or "", "1" if deleted_only else "0", str(lines)]
+    return as_root_script_cmd(OPEN_FILES_SCRIPT, args, OPEN_FILES_PLAIN_NOTE, (0, OPEN_FILES_NOT_FOUND))
+
+@mcp.tool(annotations=READ_ONLY)
+def get_open_files(
+    host: str,
+    user: str,
+    pid: Optional[int] = None,
+    name: Optional[str] = None,
+    path: Optional[str] = None,
+    deleted_only: bool = False,
+    lines: int = OPEN_FILES_DEFAULT_LINES,
+    port: int = 22,
+    password_env: Optional[str] = None,
+    key_path: Optional[str] = None,
+    timeout: int = TIMEOUT_DEFAULT_S,
+    accept_new_hostkey: bool = False,
+) -> Dict[str, Any]:
+    """
+    Open files of processes, like lsof, by pid, name or path. deleted_only=True: deleted
+    files still taking space, when du cannot explain a full disk.
+    """
+    if pid is not None and not is_valid_pid(pid):
+        return {"ok": False, "error": PID_ERROR}
+    if name is not None:
+        error = process_name_error(name)
+        if error:
+            return {"ok": False, "error": error}
+    if path is not None:
+        if not isinstance(path, str):
+            return {"ok": False, "error": OPEN_FILES_PATH_ERROR}
+        # the remote host is Linux whatever this one is; normpath keeps a leading '//'
+        path = posixpath.normpath(path)
+        if path.startswith("//"):
+            path = "/" + path.lstrip("/")
+        if not path.startswith("/") or re.search(FORBIDDEN_CHARS, path):
+            return {"ok": False, "error": OPEN_FILES_PATH_ERROR}
+    if not isinstance(deleted_only, bool):
+        return {"ok": False, "error": "Invalid value of deleted_only, should be Boolean"}
+    if not is_valid_lines(lines):
+        return {"ok": False, "error": LINES_ERROR}
+    cmd = open_files_cmd(pid, name, path, deleted_only, lines)
+    result = run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
+    data = result.get("data")
+    if isinstance(data, dict) and data.get("exit_code") == OPEN_FILES_NOT_FOUND and "error" not in result:
+        # the script's reason: "no process with PID 123", "no process named 'nginx'", ...
+        lines_out = (data.get("stdout") or "").strip().splitlines()
+        result["error"] = lines_out[-1] if lines_out else "Process not found"
+    return result
+
+@mcp.tool(annotations=READ_ONLY)
 def get_ip_addr(
     host: str,
     user: str,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Collects ip addr show output (network interfaces, their state, MAC, IPv4 and IPv6 addresses)
-    from a remote Linux host via SSH
+    Network interfaces with state, MAC and addresses (ip addr).
     """
     cmd = "ip addr show"
-    return run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+    return run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_ip_route(
     host: str,
     user: str,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Collects the IPv4 and IPv6 routing tables (ip route show, ip -6 route show: default gateway,
-    per-interface routes) from a remote Linux host via SSH
+    IPv4 and IPv6 routing tables (ip route).
     """
     # ip route show prints IPv4 only, hence the second call for IPv6
     cmd = "echo '== IPv4 =='; ip route show; echo '== IPv6 =='; ip -6 route show"
-    return run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+    return run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
 
 IP_NEIGH_NO_IP_HEADER = (
     "# ip neigh is not available: IPv4 neighbors from /proc/net/arp "
@@ -4028,59 +4131,43 @@ def ip_neigh_cmd(details: bool = False) -> str:
         f"else echo {shlex.quote(IP_NEIGH_NO_IP_HEADER)}; cat /proc/net/arp; fi"
     )
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_ip_neigh(
     host: str,
     user: str,
     details: bool = False,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Lists the neighbor (ARP / NDP) table of a remote Linux host via SSH, like arp -a
-    (ip -4 neigh show, ip -6 neigh show): each neighbor's IP, interface, MAC (lladdr), the
-    `router` flag and its state. REACHABLE / STALE: the neighbor answered; FAILED /
-    INCOMPLETE: an address that does not answer ARP (a gateway that is gone, a wrong VLAN);
-    PERMANENT: a static entry. Reads the kernel's table only: it sends nothing on the network.
-    details=True (ip -s neigh) adds 'used A/B/C' to each entry: seconds since it was last
-    used / confirmed / updated, which tells a STALE entry seen a minute ago from a long-dead one.
-    Where ip neigh is not available, the output starts with a '# ip neigh is not available'
-    line and lists /proc/net/arp instead (IPv4 only, no timers).
+    The ARP / NDP neighbor table (ip neigh): FAILED or INCOMPLETE is an address that does
+    not answer.
     """
     if not isinstance(details, bool):
         return {"ok": False, "error": "Invalid value of details, should be Boolean"}
     cmd = ip_neigh_cmd(details)
-    return run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+    return run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_dns_lookup(
     name: str,
     host: str,
     user: str,
     use_dig: bool = False,
-    record_type: str = "A",
+    record_type: DnsRecordType = "A",
     server: Optional[str] = None,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Resolves a hostname (or reverse-resolves an IP address) ON a remote Linux host via SSH,
-    and prints its /etc/resolv.conf. USE THIS TOOL to check what a name resolves to from that host.
-    By default uses getent, which resolves exactly like applications on the host do
-    (/etc/hosts, nsswitch.conf, then DNS). A name that does not resolve gives exit code 2.
-    use_dig=True queries the DNS servers directly with dig (bypassing /etc/hosts) and returns the
-    full answer: status (NOERROR, NXDOMAIN, SERVFAIL), CNAME chain, TTLs, the server that answered
-    and query time. It fails with exit code 127 if dig is not installed - then use use_dig=False.
-    The next two parameters require use_dig=True:
-    record_type is one of A (default), AAAA, CNAME, MX, NS, TXT, SOA, PTR, SRV, CAA.
-    server (IP address or hostname, e.g. '8.8.8.8') asks that DNS server instead of the ones in
-    /etc/resolv.conf - compare both answers to tell a broken resolver from a broken record.
+    Resolves a name or IP as apps on the host do (getent), and shows /etc/resolv.conf.
+    use_dig=True asks DNS directly; record_type and server need it.
     """
     is_ip = is_valid_ip_address(name)
     if not is_ip and not is_valid_hostname(name):
@@ -4121,32 +4208,23 @@ def get_dns_lookup(
         "echo '== /etc/resolv.conf =='; cat /etc/resolv.conf; "
         f"echo; echo {shlex.quote(f'== {lookup} ==')}; {lookup_cmd}"
     )
-    return run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+    return run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def check_tcp_connect(
     target_host: str,
     target_port: int,
     host: str,
     user: str,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Checks FROM a remote Linux host (reached via SSH) whether a TCP connection to
-    target_host:target_port can be opened (nc -vz). USE THIS TOOL to tell whether a service
-    (database, API, another server) is reachable from that host.
-    target_host is a hostname or an IPv4/IPv6 address, target_port is 1-65535. Do not confuse them
-    with host/port, which are the SSH connection to the machine the check runs on.
-    Only the connection is opened and closed, no data is sent. One port per call.
-    ok=True means the port accepted the connection. Otherwise nc's message tells why:
-    'Connection refused' - the target is reachable but nothing listens on the port;
-    'timed out' - no answer in 3 seconds, usually a firewall or a routing problem;
-    a name resolution error - check the name with get_dns_lookup.
-    Fails with exit code 127 if nc is not installed on the host.
+    Whether a TCP connection from the host to target_host:target_port opens (nc -vz).
+    host/port are the SSH connection, not the target.
     """
     if not (is_valid_ip_address(target_host) or is_valid_hostname(target_host)):
         return {"ok": False, "error": TCP_TARGET_ERROR}
@@ -4160,13 +4238,14 @@ def check_tcp_connect(
         "echo 'nc is not installed on this host' >&2; exit 127; fi; "
         f"nc -vz -w {TCP_CONNECT_TIMEOUT_S} {shlex.quote(target_host)} {target_port}"
     )
-    return run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+    return run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
 
 # check_http builds the URL from parts, so the caller never gives one: a closed list of
 # schemes (curl knows file://, dict://, gopher://, ...), a validated host and port, and a
 # path of plain characters with no query string, fragment or %-encoding (see
 # decision_records/check_http.md)
-HTTP_SCHEMES = ("http", "https")
+HttpScheme = Annotated[Literal["http", "https"], BeforeValidator(lowercase_enum_value)]
+HTTP_SCHEMES = enum_values(HttpScheme)
 HTTP_SCHEME_ERROR = "Invalid scheme, should be one of: " + ", ".join(HTTP_SCHEMES)
 HTTP_PATH_MAX_LENGTH = 512
 HTTP_PATH_PATTERN = re.compile(r"/[A-Za-z0-9._~/-]*")
@@ -4251,46 +4330,27 @@ def check_http_cmd(url: str) -> str:
         f"echo {shlex.quote(HTTP_NO_CLIENT_ERROR)} >&2; exit 127"
     )
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def check_http(
     target_host: str,
     host: str,
     user: str,
-    scheme: str = "https",
+    scheme: HttpScheme = "https",
     target_port: Optional[int] = None,
     path: str = "/",
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Checks FROM a remote Linux host (reached via SSH) whether an HTTP(S) endpoint answers,
-    with one GET request (curl): the status code, where the time goes and whether TLS
-    verified. USE THIS TOOL for health and status endpoints ('/healthz', '/status') of a
-    service as seen from that host; it is not for reading pages: the response body is
-    never shown. Do not confuse target_host/target_port with host/port, which are the SSH
-    connection to the machine the check runs on.
-    The URL is built from scheme ('http' or 'https'), target_host (a hostname or an
-    IPv4/IPv6 address), target_port (1-65535; default 80 / 443) and path ('/' followed by
-    ASCII letters, digits and '. _ ~ / -'; no query string).
-    Output (curl): http_code, http_version, remote_ip, remote_port, redirect_url (without
-    its query string), ssl_verify_result (0 = verified), and the times in seconds from the
-    start: time_namelookup (DNS), time_connect (TCP), time_appconnect (TLS),
-    time_starttransfer (first byte) and time_total.
-    ok=True means a response with a status below 400. A 4xx/5xx gives ok=False, exit code
-    22, and still all the fields. Redirects are not followed: the 3xx and its redirect_url
-    are the answer; call again for the target. A connection, DNS or TLS failure is in
-    stderr, with http_code 000. A '# proxy variables set:' line names the proxy variables
-    of the SSH session, which may route the request.
-    Where curl is missing (e.g. Alpine), wget --spider is used: status lines, Location and
-    wget's messages, no timings. BusyBox wget follows redirects; GNU wget does not, and a
-    3xx then gives ok=False ('0 redirections exceeded').
-    Fails with exit code 127 if neither curl nor wget is installed on the host.
+    One GET from the host to an HTTP(S) endpoint, e.g. /healthz (curl): status, timings,
+    TLS; no body, no redirects followed. host/port are the SSH connection, not the target.
     """
     if not (is_valid_ip_address(target_host) or is_valid_hostname(target_host)):
         return {"ok": False, "error": TCP_TARGET_ERROR}
+    scheme = lowercase_enum_value(scheme)
     if scheme not in HTTP_SCHEMES:
         return {"ok": False, "error": HTTP_SCHEME_ERROR}
     if target_port is not None and not is_valid_tcp_port(target_port):
@@ -4298,30 +4358,24 @@ def check_http(
     if not is_valid_http_path(path):
         return {"ok": False, "error": HTTP_PATH_ERROR}
     cmd = check_http_cmd(http_url(scheme, target_host, target_port, path))
-    return run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+    return run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_service_logs_from_journalctl(
     service: str,
     host: str,
     user: str,
     lines: int = 200,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
     since: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Gets recent journald logs for a specific systemd service.
-    Optional since limits them to a time window: '30 min ago', '2 hours ago', 'today',
-    'yesterday' or 'YYYY-MM-DD HH:MM:SS' (the last `lines` entries within it are returned).
-    Log lines can hold secrets.
-    Values that look like secrets (passwords, tokens, keys, credentials in URLs) are replaced
-    by '<redacted>' before the output is returned; the "redaction" field of the result says
-    how many. It is pattern-based: a secret in an unusual form may still be shown, and a
-    harmless value that looks like one may be hidden.
+    The last `lines` journal entries of one systemd service. Values that look like secrets
+    are redacted.
     """
     error = systemd_unit_name_error(service, what="service")
     if error:
@@ -4338,7 +4392,7 @@ def get_service_logs_from_journalctl(
         if safe_since is None:
             return {"ok": False, "error": SINCE_ERROR}
         cmd += f" --since {shlex.quote(safe_since)}"
-    result = run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+    result = run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
     return redact_secrets_in_result(result)
 
 def journal_errors_cmd(lines: int, current_boot_only: bool = False, safe_since: Optional[str] = None) -> str:
@@ -4351,30 +4405,22 @@ def journal_errors_cmd(lines: int, current_boot_only: bool = False, safe_since: 
         cmd += f" --since {shlex.quote(safe_since)}"
     return cmd
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_journal_errors(
     host: str,
     user: str,
     lines: int = 200,
     current_boot_only: bool = False,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
     since: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Gets recent journald entries of priority warning and above (warning, err, crit, alert, emerg)
-    from ALL units and the kernel. USE THIS TOOL FIRST when you don't know which service is at fault.
-    With current_boot_only=True only entries since the last boot are returned.
-    Optional since limits them to a time window: '30 min ago', '2 hours ago', 'today',
-    'yesterday' or 'YYYY-MM-DD HH:MM:SS' (the last `lines` entries within it are returned).
-    Log lines can hold secrets.
-    Values that look like secrets (passwords, tokens, keys, credentials in URLs) are replaced
-    by '<redacted>' before the output is returned; the "redaction" field of the result says
-    how many. It is pattern-based: a secret in an unusual form may still be shown, and a
-    harmless value that looks like one may be hidden.
+    Recent journal warnings and errors from all units and the kernel. Call first when you
+    don't know which service is at fault. Values that look like secrets are redacted.
     """
     if not is_valid_lines(lines):
         return {"ok": False, "error": LINES_ERROR}
@@ -4387,7 +4433,7 @@ def get_journal_errors(
         if safe_since is None:
             return {"ok": False, "error": SINCE_ERROR}
     cmd = journal_errors_cmd(lines, current_boot_only, safe_since)
-    result = run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+    result = run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
     return redact_secrets_in_result(result)
 
 JOURNAL_DISK_USAGE_PLAIN_NOTE = (
@@ -4401,26 +4447,21 @@ JOURNAL_DISK_USAGE_CMD = (
     f"{as_root_or_plain('journalctl --disk-usage', JOURNAL_DISK_USAGE_PLAIN_NOTE)}"
 )
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_journalctl_disk_usage(
     host: str,
     user: str,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Shows how much disk space the systemd journal takes (journalctl --disk-usage): the sum
-    of all active and archived journal files. USE THIS TOOL when /var/log is large or the
-    disk is full on a systemd host.
-    If the login user is not root, runs through sudo -n / doas -n so that every journal is
-    counted; if that is not allowed, runs as the login user and says so in a
-    "# not run as root" line (the total then covers only the journals it can read).
+    Disk space the systemd journal takes (journalctl --disk-usage).
     """
     cmd = JOURNAL_DISK_USAGE_CMD
-    return run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+    return run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
 
 BUSYBOX_LAST_HEADER ="# BusyBox: last (short times without the year)"
 BUSYBOX_LAST_SINCE_ERROR = "last on this host is the BusyBox one and cannot filter by time; call without since"
@@ -4432,7 +4473,7 @@ def _run_login_history(
     lines: int,
     since: Optional[str],
     port: int,
-    password: Optional[str],
+    password_env: Optional[str],
     key_path: Optional[str],
     timeout: int,
     accept_new_hostkey: bool,
@@ -4465,82 +4506,65 @@ def _run_login_history(
         f"if ! command -v {binary} >/dev/null 2>&1; then "
         f"echo '{binary} is not installed on this host' >&2; exit 127; fi; {cmd}"
     )
-    return run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+    return run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_last_logins(
     host: str,
     user: str,
     lines: int = 50,
     since: Optional[str] = None,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Lists recent SUCCESSFUL logins (last, from wtmp) to a remote Linux host via SSH, newest first:
-    user, terminal, source address, login/logout time. Also shows reboots.
-    For failed login attempts use get_failed_logins.
-    On BusyBox hosts (Alpine), where last takes no options, the output is plain `last`
-    cut to `lines` rows: its first line starts with '# BusyBox', times have no year,
-    and since is not supported (the tool fails with a message saying so).
-    Optional since limits them to a time window: '30 min ago', '2 hours ago', 'today',
-    'yesterday' or 'YYYY-MM-DD HH:MM:SS'.
+    Recent successful logins and reboots (last). Failed ones: get_failed_logins.
     """
     return _run_login_history(
-        "last", host, user, lines, since, port, password, key_path, timeout, accept_new_hostkey
+        "last", host, user, lines, since, port, password_env, key_path, timeout, accept_new_hostkey
     )
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_failed_logins(
     host: str,
     user: str,
     lines: int = 50,
     since: Optional[str] = None,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Lists recent FAILED login attempts (lastb, from btmp) on a remote Linux host via SSH, newest first:
-    attempted user, terminal, source address, time. USE THIS TOOL to check for brute-force attempts.
-    Requires root, since btmp is not world-readable: when the login user is not root,
-    the command is run through passwordless sudo or doas (sudo -n / doas -n).
-    Optional since limits them to a time window: '30 min ago', '2 hours ago', 'today',
-    'yesterday' or 'YYYY-MM-DD HH:MM:SS'.
+    Recent failed login attempts (lastb), for brute-force checks.
     """
     return _run_login_history(
-        "lastb", host, user, lines, since, port, password, key_path, timeout, accept_new_hostkey
+        "lastb", host, user, lines, since, port, password_env, key_path, timeout, accept_new_hostkey
     )
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_coredumps(
     host: str,
     user: str,
-    command: str = "list",
+    command: CoredumpCommand = "list",
     pid: Optional[int] = None,
     lines: int = 50,
     since: Optional[str] = None,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: int = TIMEOUT_DEFAULT_S,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Inspects crashes (core dumps) recorded by systemd-coredump on a remote Linux host via SSH.
-    command='list' lists the last `lines` core dumps (time, PID, signal, executable), below the column header.
-    When there are no core dumps, coredumpctl exits with code 1 and ok is False - that is not a failure.
-    command='info' shows details of a core dump (signal, command line, stack trace if available):
-    of the given pid, or of the most recent one when pid is omitted.
-    Optional since limits them to a time window: '30 min ago', '2 hours ago', 'today',
-    'yesterday' or 'YYYY-MM-DD HH:MM:SS'.
-    Seeing other users' core dumps usually requires root.
+    Core dumps (coredumpctl): command='list' lists them, command='info' shows one (pid, or
+    the latest).
     """
+    command = lowercase_enum_value(command)
     if not is_valid_coredump_command(command):
         return {"ok": False, "error": COREDUMP_COMMAND_ERROR}
     if pid is not None and not is_valid_pid(pid):
@@ -4561,7 +4585,7 @@ def get_coredumps(
     if command == "list":
         # coredumpctl lists oldest first, so the tail keeps the most recent ones
         cmd = tail_keeping_header(cmd, lines)
-    return run_ssh_command(host, user, cmd, port, password, key_path, timeout, accept_new_hostkey)
+    return run_ssh_command(host, user, cmd, port, password_env, key_path, timeout, accept_new_hostkey)
 
 # ---- Host overview ----
 # Many facts in one tool call: every section is exactly what one existing tool sends (the
@@ -4601,46 +4625,20 @@ def tool_default_timeout(tool: str) -> int:
     return inspect.signature(globals()[tool]).parameters["timeout"].default
 HOST_OVERVIEW_TIMEOUT_ERROR = TIMEOUT_ERROR + " per section"
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def get_host_overview(
     host: str,
     user: str,
     port: int = 22,
-    password: Optional[str] = None,
+    password_env: Optional[str] = None,
     key_path: Optional[str] = None,
     timeout: Optional[int] = None,
     accept_new_hostkey: bool = False,
 ) -> Dict[str, Any]:
     """
-    Collects a broad first look at a remote Linux host in one tool call: a good first call
-    on an unfamiliar host, before the narrower tools. Facts only: no thresholds, no
-    findings, no judgement of what is normal; interpreting them is left to the caller.
-    Each section is exactly the result of the tool named in its source_tool, with that
-    tool's defaults (its timeout included), so that tool's description applies to it:
-    hostname (get_hostname), os_release (get_distroname_version), kernel (get_kernel_version),
-    libc (get_libc_version), uptime (get_uptime), cpu (get_cpu_info), memory (get_free_memory),
-    pressure (get_pressure), disk_free (get_disk_free), inode_usage (get_inode_usage),
-    mount_problems (get_mount_problems), failed_units (get_systemd_list_failed),
-    top_cpu_processes (get_ps_aux_top_cpu_consumers), top_memory_processes
-    (get_ps_aux_top_mem_consumers), listening_sockets (get_listening_sockets),
-    socket_summary (get_socket_summary, top 20 rows), journal_errors (get_journal_errors,
-    last 200 warnings and errors).
-    Parts that need root (findmnt --verify in mount_problems, process names in
-    listening_sockets and socket_summary) use sudo -n / doas -n and fall back as those tools do.
-    data.sections maps each section, in this order, to {source_tool, ok, exit_code, stdout,
-    stderr, seconds} plus timed_out and error when that tool's result has them. seconds is
-    the time of the section's SSH call as seen from this server.
-    mount_problems, top_cpu_processes, top_memory_processes and journal_errors are redacted
-    as their tools are: values that look like secrets (passwords, tokens, keys, credentials
-    in URLs) are replaced by '<redacted>' and redaction_replaced says how many; the
-    pattern-based caveats are in data.redaction_note.
-    A section that does not apply to the host fails on its own (e.g. failed_units and
-    journal_errors without systemd: exit code 127) and the others still run; ok is True
-    when the host was reachable for every section, whatever the sections returned.
-    timeout (seconds, 1-360), when given, is the limit for EACH section instead of its
-    tool's default (60 s). The sections run one after another over one SSH
-    connection: usually a few seconds in all.
-    The output is not shortened: about 10-20 KB on a typical server.
+    A first look at a host in one call: OS, kernel, CPU, memory, pressure, disks, mounts,
+    failed units, top processes, sockets, journal errors. Each section is the result of the
+    tool it names. Values that look like secrets are redacted.
     """
     if timeout is not None and not is_valid_timeout(timeout):
         return {"ok": False, "error": HOST_OVERVIEW_TIMEOUT_ERROR}
@@ -4649,7 +4647,7 @@ def get_host_overview(
     for name, tool, cmd in HOST_OVERVIEW_SECTIONS:
         started = time.monotonic()
         section_timeout = tool_default_timeout(tool) if timeout is None else timeout
-        result = run_ssh_command(host, user, cmd, port, password, key_path, section_timeout, accept_new_hostkey)
+        result = run_ssh_command(host, user, cmd, port, password_env, key_path, section_timeout, accept_new_hostkey)
         if tool in HOST_OVERVIEW_REDACTED_TOOLS:
             result = redact_secrets_in_result(result, HOST_OVERVIEW_REDACTED_TOOLS[tool])
         data = result.get("data")
@@ -4679,18 +4677,485 @@ def get_host_overview(
             "data": {"sections": sections, "redaction_note": REDACTION_NOTE}}
 ## == END OF TOOLS == ##
 
+## == PROMPTS == ##
+
+# Investigations the user starts (Claude Code: /mcp__<server>__<prompt> HOST USER ...): each
+# names the tools to call in order and what to report. Sent only when the user runs one.
+# Arguments are strings in MCP; an optional one defaults to "" (Optional[str] fails to render
+# under `from __future__ import annotations`).
+def prompt_target(host: str, user: str, key_path: str) -> str:
+    key = f" with key_path {key_path}" if key_path else ""
+    return (f"Use the safe-ssh-mcp tools on host {host} as user {user}{key}. They are read-only: "
+            "give any fix as a command for me to run. If a call fails to connect, report the "
+            "error; then stop.")
+
+@mcp.prompt()
+def triage_host(host: str, user: str, key_path: str = "") -> str:
+    """Health check of a host: what is wrong, most severe first."""
+    return f"""{prompt_target(host, user, key_path)}
+
+Check the health of the host.
+1. get_host_overview.
+2. Dig into each problem it shows: failed units: get_systemd_status and
+   get_service_logs_from_journalctl; a filesystem nearly full: get_disk_usage and
+   get_open_files with deleted_only=true; memory or CPU pressure: get_pressure,
+   get_ps_aux_top_mem_consumers, get_ps_aux_top_cpu_consumers; errors in the log:
+   get_journal_errors with current_boot_only=true.
+3. Report the problems, most severe first, each with the output lines that show it and the
+   likely cause; then, in one line, what looked fine."""
+
+@mcp.prompt()
+def disk_full(host: str, user: str, path: str = "/", key_path: str = "") -> str:
+    """What fills a filesystem, and what is safe to clean."""
+    return f"""{prompt_target(host, user, key_path)}
+
+Find what fills the filesystem of {path}.
+1. get_disk_free and get_inode_usage: is it space or inodes, and which filesystem.
+2. get_disk_usage on {path}, then on its largest directories.
+3. get_open_files with deleted_only=true: deleted files still held open, which du cannot see.
+4. If logs are large: get_journalctl_disk_usage; if Docker runs: get_docker_images.
+5. Report the largest consumers with sizes, which are safe to clean, and the cleanup
+   commands."""
+
+@mcp.prompt()
+def service_down(host: str, user: str, service: str, key_path: str = "") -> str:
+    """Why a systemd service is not running or not answering."""
+    return f"""{prompt_target(host, user, key_path)}
+
+Find why the service {service} is not working.
+1. get_systemd_status and get_systemd_unit_definition for {service}.
+2. get_service_logs_from_journalctl for {service} with since='2 hours ago'; find the first
+   error, not the last.
+3. If it should listen on a port: get_listening_sockets, then check_tcp_connect or
+   check_http to that port from the host itself.
+4. If it crashed: get_coredumps; if it was killed: get_dmesg (OOM killer).
+5. Report its state, the first error with its log line, the likely cause and the fix."""
+
+@mcp.prompt()
+def slow_host(host: str, user: str, key_path: str = "") -> str:
+    """Why a host is slow: CPU, memory or disk I/O, and which process."""
+    return f"""{prompt_target(host, user, key_path)}
+
+Find why the host is slow.
+1. get_uptime (load average) and get_pressure: is the stall CPU, memory or I/O.
+2. CPU: get_mpstat and get_ps_aux_top_cpu_consumers. Memory: get_free_memory, get_vmstat,
+   get_ps_aux_top_mem_consumers, and get_dmesg for OOM kills. I/O: get_iostat and get_top.
+3. Report the bottleneck and the processes behind it, with the numbers."""
+
+@mcp.prompt()
+def login_audit(host: str, user: str, key_path: str = "") -> str:
+    """Who logs in, who tries to, and what is exposed: SSH, listening services, cron."""
+    return f"""{prompt_target(host, user, key_path)}
+
+Review access to the host.
+1. get_failed_logins and get_last_logins: sources, users and times.
+2. get_sshd_effective_config: PermitRootLogin, PasswordAuthentication, the ports.
+3. get_listening_sockets: services reachable from outside (not bound to 127.0.0.1 or ::1).
+4. get_cron_jobs: jobs that look out of place.
+5. Report what looks suspicious or risky, most serious first; say plainly if nothing does."""
+
+@mcp.prompt()
+def network_check(host: str, user: str, target_host: str, target_port: str,
+                  key_path: str = "") -> str:
+    """Whether a host can reach another host and port, and where it fails."""
+    return f"""{prompt_target(host, user, key_path)}
+
+Find whether the host can reach {target_host} on port {target_port}.
+1. get_dns_lookup for {target_host} (skip it for an IP address).
+2. get_ip_route: the route and interface it would take.
+3. check_tcp_connect to {target_host} port {target_port}; for a web port, check_http as well.
+4. If it fails: get_tcp_connections with tcp_port={target_port} (stuck SYN-SENT?) and
+   get_ip_neigh (the gateway's ARP entry).
+5. Report where it fails: name resolution, route, TCP connect or the HTTP answer."""
+## == END OF PROMPTS == ##
+
+## == CUSTOM TOOLS == ##
+
+# Tools the operator defines in TOML files in CUSTOM_TOOLS_DIR, read once at startup. Only
+# root may be able to change those files and every directory above them (as OpenSSH's
+# StrictModes checks authorized_keys), so an agent that runs as the user cannot give itself
+# new commands by writing a file. See decision_records/custom_tools.md.
+CUSTOM_TOOLS_DIR = "/etc/safe-ssh-mcp/tools.d"
+CUSTOM_TOOL_PREFIX = "custom_"
+CUSTOM_TOOLS_FILE_MAX_BYTES = 1_000_000
+CUSTOM_TOOL_NAME_PATTERN = re.compile(r"[a-z][a-z0-9_]{0,47}")
+CUSTOM_PARAM_NAME_PATTERN = re.compile(r"[a-z][a-z0-9_]{0,31}")
+# {{name}} in a command is replaced by the value of the parameter `name`. Values are built only
+# from characters the shell never treats specially (all in shlex.quote's safe set), so a
+# placeholder means the same inside or outside quotes in the command.
+CUSTOM_PLACEHOLDER_PATTERN = re.compile(r"\{\{(.*?)\}\}", re.DOTALL)
+# type = "name": cannot start with "-", so a value is never read as an option
+CUSTOM_NAME_VALUE_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@:+-]*")
+CUSTOM_NAME_MAX_LEN = 255
+CUSTOM_NAME_DEFAULT_MAX_LEN = 64
+# type = "enum": the operator lists the values, so they may start with "-" (an option)
+CUSTOM_ENUM_VALUE_PATTERN = re.compile(r"[A-Za-z0-9._@:+=,/-]{1,255}")
+CUSTOM_AS_ROOT_PATTERN = re.compile(r"\$\{?AS_ROOT\b")
+# The SSH parameters every tool takes; a custom parameter cannot have one of these names
+SSH_PARAM_NAMES = ("host", "user", "port", "password_env", "key_path", "timeout", "accept_new_hostkey")
+CUSTOM_TOOL_KEYS = ("name", "description", "command", "as_root", "redact", "timeout", "ok_exit_codes", "params")
+CUSTOM_PARAM_KEYS = {
+    "int": ("type", "description", "default", "min", "max"),
+    "enum": ("type", "description", "default", "values"),
+    "name": ("type", "description", "default", "max_len"),
+}
+
+class CustomToolsError(Exception):
+    """A custom tools file that cannot be used; the message says why."""
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+def untrusted_mode_error(st: os.stat_result, where: str, trusted_uids: Tuple[int, ...] = (0,)) -> Optional[str]:
+    """Why a file or directory with this stat could be changed by someone other than root,
+    or None. When the server runs as another user, that user must not be able to write it
+    either: an ACL can grant write that the mode bits do not show."""
+    if st.st_uid not in trusted_uids:
+        return f"{where} is owned by uid {st.st_uid}; it must be owned by root"
+    if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        return f"{where} is writable by its group or by others ({stat.filemode(st.st_mode)})"
+    if os.geteuid() != st.st_uid and os.access(where, os.W_OK):
+        return f"{where} is writable by this user (an ACL?)"
+    return None
+
+def untrusted_path_error(path: str, trusted_uids: Tuple[int, ...] = (0,),
+                         stat_fn: Callable[[str], os.stat_result] = os.stat) -> Optional[str]:
+    """Why path cannot be trusted, or None. Checked like OpenSSH's StrictModes: path, after
+    resolving symlinks, and every directory above it up to / must pass untrusted_mode_error;
+    whoever can write one of those directories can replace what is below it."""
+    current = os.path.realpath(path)
+    while True:
+        try:
+            st = stat_fn(current)
+        except OSError as e:
+            return f"cannot read {current}: {e.strerror}"
+        error = untrusted_mode_error(st, current, trusted_uids)
+        if error:
+            return error
+        parent = os.path.dirname(current)
+        if parent == current:
+            return None
+        current = parent
+
+def read_trusted_file(path: str, trusted_uids: Tuple[int, ...] = (0,)) -> bytes:
+    """Reads a file from a directory that untrusted_path_error accepted. The file must be a
+    regular file, not a symlink, and pass untrusted_mode_error; it is checked once open, so
+    the file checked is the file read."""
+    if os.path.islink(path):
+        raise CustomToolsError("it is a symbolic link; put the file itself in the directory")
+    # O_NONBLOCK: opening a FIFO must not hang the server's start
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise CustomToolsError("it is not a regular file")
+        error = untrusted_mode_error(st, path, trusted_uids)
+        if error:
+            raise CustomToolsError(error)
+        data = f.read(CUSTOM_TOOLS_FILE_MAX_BYTES + 1)
+    if len(data) > CUSTOM_TOOLS_FILE_MAX_BYTES:
+        raise CustomToolsError(f"it is larger than {CUSTOM_TOOLS_FILE_MAX_BYTES} bytes")
+    return data
+
+def custom_param_rules(param: Dict[str, Any]) -> str:
+    """The values a custom tool parameter accepts, for error messages and the tool description."""
+    if param["type"] == "int":
+        return f"an integer from {param['min']} to {param['max']}"
+    if param["type"] == "enum":
+        return "one of: " + ", ".join(param["values"])
+    return (f"ASCII letters, digits and . _ @ : + - only, starting with a letter or digit, "
+            f"at most {param['max_len']} characters")
+
+def custom_param_error(name: str, param: Dict[str, Any], value: Any) -> Optional[str]:
+    """Checks a value of a custom tool parameter; returns the error message or None."""
+    if param["type"] == "int":
+        ok = _is_int(value) and param["min"] <= value <= param["max"]
+    elif param["type"] == "enum":
+        ok = isinstance(value, str) and value in param["values"]
+    else:
+        ok = (isinstance(value, str) and len(value) <= param["max_len"]
+              and CUSTOM_NAME_VALUE_PATTERN.fullmatch(value) is not None)
+    return None if ok else f"Invalid {name}: {custom_param_rules(param)}"
+
+def _parse_custom_param(name: str, spec: Any, where: str) -> Dict[str, Any]:
+    if not CUSTOM_PARAM_NAME_PATTERN.fullmatch(name) or keyword.iskeyword(name):
+        raise CustomToolsError(
+            f"{where}: parameter name {name!r} must be lowercase ASCII letters, digits and _, "
+            "starting with a letter, at most 32 characters, and not a Python keyword")
+    if name in SSH_PARAM_NAMES:
+        raise CustomToolsError(
+            f"{where}: parameter name {name!r} is taken: every tool has the parameters "
+            + ", ".join(SSH_PARAM_NAMES))
+    where = f"{where}, parameter {name!r}"
+    if not isinstance(spec, dict):
+        raise CustomToolsError(f"{where} must be a table")
+    kind = spec.get("type")
+    if kind not in CUSTOM_PARAM_KEYS:
+        raise CustomToolsError(f"{where}: type must be one of: " + ", ".join(CUSTOM_PARAM_KEYS))
+    unknown = sorted(set(spec) - set(CUSTOM_PARAM_KEYS[kind]))
+    if unknown:
+        raise CustomToolsError(f"{where}: unknown key(s) {', '.join(unknown)}; a {kind} parameter has: "
+                               + ", ".join(CUSTOM_PARAM_KEYS[kind]))
+    description = spec.get("description")
+    if not isinstance(description, str) or not description.strip():
+        raise CustomToolsError(f"{where}: description is required")
+    param: Dict[str, Any] = {"type": kind, "description": description.strip()}
+    if kind == "int":
+        low, high = spec.get("min"), spec.get("max")
+        if not (_is_int(low) and _is_int(high) and low <= high):
+            raise CustomToolsError(f"{where}: an int parameter needs integers min and max, min <= max")
+        param.update(min=low, max=high)
+    elif kind == "enum":
+        values = spec.get("values")
+        if (not isinstance(values, list) or not values or len(set(map(str, values))) != len(values)
+                or not all(isinstance(v, str) and CUSTOM_ENUM_VALUE_PATTERN.fullmatch(v) for v in values)):
+            raise CustomToolsError(
+                f"{where}: an enum parameter needs values, a list of different strings of ASCII "
+                "letters, digits and . _ @ : + = , / - (at most 255 characters each)")
+        param["values"] = tuple(values)
+    else:
+        max_len = spec.get("max_len", CUSTOM_NAME_DEFAULT_MAX_LEN)
+        if not (_is_int(max_len) and 1 <= max_len <= CUSTOM_NAME_MAX_LEN):
+            raise CustomToolsError(f"{where}: max_len must be an integer from 1 to {CUSTOM_NAME_MAX_LEN}")
+        param["max_len"] = max_len
+    if "default" in spec:
+        error = custom_param_error(name, param, spec["default"])
+        if error:
+            raise CustomToolsError(f"{where}: the default is not valid. {error}")
+        param["default"] = spec["default"]
+    return param
+
+def _parse_custom_tool(table: Dict[str, Any], where: str, source: str) -> Dict[str, Any]:
+    unknown = sorted(set(table) - set(CUSTOM_TOOL_KEYS))
+    if unknown:
+        raise CustomToolsError(f"{where}: unknown key(s) {', '.join(unknown)}; a tool has: "
+                               + ", ".join(CUSTOM_TOOL_KEYS))
+    name = table.get("name")
+    if not isinstance(name, str) or not CUSTOM_TOOL_NAME_PATTERN.fullmatch(name):
+        raise CustomToolsError(f"{where}: name must be lowercase ASCII letters, digits and _, "
+                               "starting with a letter, at most 48 characters")
+    where = f"tool {name!r}"
+    description = table.get("description")
+    if not isinstance(description, str) or not description.strip():
+        raise CustomToolsError(f"{where}: description is required")
+    command = table.get("command")
+    if not isinstance(command, str) or not command.strip() or "\x00" in command:
+        raise CustomToolsError(f"{where}: command is required (a string without NUL characters)")
+    flags = {}
+    for flag, default in (("as_root", False), ("redact", True)):
+        flags[flag] = table.get(flag, default)
+        if not isinstance(flags[flag], bool):
+            raise CustomToolsError(f"{where}: {flag} must be true or false")
+    timeout = table.get("timeout", TIMEOUT_DEFAULT_S)
+    if not is_valid_timeout(timeout):
+        raise CustomToolsError(f"{where}: timeout must be an integer from {TIMEOUT_MIN_S} to {TIMEOUT_MAX_S}")
+    ok_exit_codes = table.get("ok_exit_codes", [0])
+    if not (isinstance(ok_exit_codes, list) and ok_exit_codes
+            and all(_is_int(c) and 0 <= c <= 255 for c in ok_exit_codes)):
+        raise CustomToolsError(f"{where}: ok_exit_codes must be a list of integers from 0 to 255")
+    params_table = table.get("params", {})
+    if not isinstance(params_table, dict):
+        raise CustomToolsError(f"{where}: params must be a table: [tool.params.NAME]")
+    params = {pname: _parse_custom_param(pname, spec, where) for pname, spec in params_table.items()}
+    used = [m.group(1) for m in CUSTOM_PLACEHOLDER_PATTERN.finditer(command)]
+    for field in used:
+        if field not in params:
+            raise CustomToolsError(f"{where}: the command has {{{{{field}}}}}, but no parameter "
+                                   f"{field!r} is declared ({{{{ and }}}} mark a parameter)")
+    unused = [pname for pname in params if pname not in used]
+    if unused:
+        raise CustomToolsError(f"{where}: parameter(s) not used in the command: {', '.join(unused)}")
+    uses_as_root = CUSTOM_AS_ROOT_PATTERN.search(command) is not None
+    if flags["as_root"] and not uses_as_root:
+        raise CustomToolsError(f"{where}: as_root = true, but the command never uses $AS_ROOT; "
+                               "put $AS_ROOT before each program that must run as root")
+    if uses_as_root and not flags["as_root"]:
+        raise CustomToolsError(f"{where}: the command uses $AS_ROOT, which is set only with as_root = true")
+    return {"name": name, "tool_name": CUSTOM_TOOL_PREFIX + name, "description": description.strip(),
+            "command": command, "as_root": flags["as_root"], "redact": flags["redact"], "timeout": timeout,
+            "ok_exit_codes": tuple(ok_exit_codes), "params": params, "source": source}
+
+def parse_custom_tools(text: str, source: str) -> List[Dict[str, Any]]:
+    """Parses and checks a custom tools file (source is its path, shown in the tool
+    descriptions). Raises CustomToolsError at the first problem: a file is used whole or not
+    at all."""
+    try:
+        doc = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as e:
+        raise CustomToolsError(f"not valid TOML: {e}") from None
+    unknown = sorted(set(doc) - {"tool"})
+    if unknown:
+        raise CustomToolsError(f"unknown top-level key(s) {', '.join(unknown)}; each tool is a [[tool]] table")
+    tables = doc.get("tool", [])
+    if not isinstance(tables, list) or not all(isinstance(t, dict) for t in tables):
+        raise CustomToolsError("tool must be an array of tables: write each tool as [[tool]]")
+    tools: List[Dict[str, Any]] = []
+    for index, table in enumerate(tables, 1):
+        tool = _parse_custom_tool(table, f"tool #{index}", source)
+        if any(t["name"] == tool["name"] for t in tools):
+            raise CustomToolsError(f"two tools are named {tool['name']!r}")
+        tools.append(tool)
+    return tools
+
+def custom_tool_cmd(tool: Dict[str, Any], values: Dict[str, Any]) -> str:
+    """Builds a custom tool's command; values must already be checked by custom_param_error."""
+    def quoted_value(match: re.Match) -> str:
+        # {{name}} -> the value of parameter name, shell-quoted
+        return shlex.quote(str(values[match.group(1)]))
+
+    cmd = CUSTOM_PLACEHOLDER_PATTERN.sub(quoted_value, tool["command"])
+    return AS_ROOT_PREFIX + cmd if tool["as_root"] else cmd
+
+def custom_tool_description(tool: Dict[str, Any]) -> str:
+    lines = [tool["description"], ""]
+    for pname, param in tool["params"].items():
+        default = f" (default: {param['default']!r})" if "default" in param else ""
+        lines.append(f"{pname}: {param['description']}; {custom_param_rules(param)}{default}.")
+    lines.append(f"Runs on the host: {tool['command']}")
+    lines.append(f"Operator-defined tool from {tool['source']}: not one of safe-ssh-mcp's built-in "
+                 "read-only tools.")
+    if tool["redact"]:
+        lines.append(f"Values that look like secrets are replaced by '{REDACTED}' before the output is "
+                     "returned; the \"redaction\" field of the result says how many.")
+    return "\n".join(lines)
+
+def make_custom_tool(tool: Dict[str, Any]) -> Callable[..., Dict[str, Any]]:
+    """Builds the function of a custom tool: its signature (the tool's parameters, then the
+    SSH parameters every tool has) gives FastMCP the input schema."""
+    P = inspect.Parameter
+    params = []
+    for pname, param in tool["params"].items():
+        annotation = {"int": int, "name": str}.get(param["type"]) or Literal[param.get("values")]
+        params.append(P(pname, P.KEYWORD_ONLY, default=param.get("default", P.empty), annotation=annotation))
+    params += [
+        P("host", P.KEYWORD_ONLY, annotation=str),
+        P("user", P.KEYWORD_ONLY, annotation=str),
+        P("port", P.KEYWORD_ONLY, default=22, annotation=int),
+        P("password_env", P.KEYWORD_ONLY, default=None, annotation=Optional[str]),
+        P("key_path", P.KEYWORD_ONLY, default=None, annotation=Optional[str]),
+        P("timeout", P.KEYWORD_ONLY, default=tool["timeout"], annotation=int),
+        P("accept_new_hostkey", P.KEYWORD_ONLY, default=False, annotation=bool),
+    ]
+    signature = inspect.Signature(params, return_annotation=Dict[str, Any])
+
+    def custom_tool(**kwargs: Any) -> Dict[str, Any]:
+        bound = signature.bind(**kwargs)
+        bound.apply_defaults()
+        args = bound.arguments
+        for pname, param in tool["params"].items():
+            error = custom_param_error(pname, param, args[pname])
+            if error:
+                logger.error(f"{tool['tool_name']} tool: {error}")
+                return {"ok": False, "error": error}
+        cmd = custom_tool_cmd(tool, args)
+        result = run_ssh_command(args["host"], args["user"], cmd, args["port"], args["password_env"],
+                                 args["key_path"], args["timeout"], args["accept_new_hostkey"],
+                                 tool["ok_exit_codes"])
+        return redact_secrets_in_result(result) if tool["redact"] else result
+
+    custom_tool.__signature__ = signature
+    custom_tool.__annotations__ = {p.name: p.annotation for p in params} | {"return": Dict[str, Any]}
+    custom_tool.__name__ = custom_tool.__qualname__ = tool["tool_name"]
+    custom_tool.__doc__ = custom_tool_description(tool)
+    return custom_tool
+
+def _custom_tools_problem(message: str) -> None:
+    # stderr is safe, stdout carries MCP; without it the operator would only find out in the log
+    logger.error(message)
+    print(f"safe-ssh-mcp: {message}", file=sys.stderr)
+
+def load_custom_tools(directory: str = CUSTOM_TOOLS_DIR,
+                      trusted_uids: Tuple[int, ...] = (0,)) -> List[Dict[str, Any]]:
+    """Reads the *.toml files of directory in name order and returns their tools. Nothing is
+    read when the directory is missing, or when someone other than root could change it; a
+    file with any problem is skipped whole, and the next file is read."""
+    if not hasattr(os, "geteuid"):  # Windows: no owner and mode bits to check
+        logger.debug("custom tools: not supported on this platform")
+        return []
+    # Only a missing directory is silent; os.path.isdir would also hide "Permission denied"
+    try:
+        is_dir = stat.S_ISDIR(os.stat(directory).st_mode)
+    except FileNotFoundError:
+        logger.debug(f"custom tools: no directory {directory}")
+        return []
+    except OSError as e:
+        _custom_tools_problem(f"not loading custom tools from {directory}: {e.strerror}")
+        return []
+    if not is_dir:
+        _custom_tools_problem(f"not loading custom tools from {directory}: it is not a directory")
+        return []
+    error = untrusted_path_error(directory, trusted_uids)
+    if error:
+        _custom_tools_problem(f"not loading custom tools from {directory}: {error}")
+        return []
+    try:
+        entries = sorted(os.listdir(directory))
+    except OSError as e:
+        _custom_tools_problem(f"not loading custom tools from {directory}: {e}")
+        return []
+    tools: List[Dict[str, Any]] = []
+    defined_in: Dict[str, str] = {}
+    for entry in entries:
+        if entry.startswith(".") or not entry.endswith(".toml"):
+            continue
+        path = os.path.join(directory, entry)
+        try:
+            data = read_trusted_file(path, trusted_uids)
+            file_tools = parse_custom_tools(data.decode("utf-8"), path)
+            for tool in file_tools:
+                if tool["name"] in defined_in:
+                    raise CustomToolsError(f"tool {tool['name']!r} is already defined in {defined_in[tool['name']]}")
+        except UnicodeDecodeError:
+            _custom_tools_problem(f"skipped custom tools file {path}: it is not UTF-8")
+            continue
+        except (CustomToolsError, OSError) as e:
+            _custom_tools_problem(f"skipped custom tools file {path}: {e}")
+            continue
+        defined_in.update((tool["name"], path) for tool in file_tools)
+        tools.extend(file_tools)
+        logger.info(f"custom tools file {path} (sha256 {hashlib.sha256(data).hexdigest()}): "
+                    + ", ".join(tool["tool_name"] for tool in file_tools))
+    return tools
+
+def register_custom_tools(directory: str = CUSTOM_TOOLS_DIR,
+                          trusted_uids: Tuple[int, ...] = (0,)) -> List[str]:
+    """Registers the tools of load_custom_tools with the MCP server; returns their names."""
+    names = []
+    for tool in load_custom_tools(directory, trusted_uids):
+        handler = make_custom_tool(tool)
+        mcp.tool(name=tool["tool_name"], description=handler.__doc__)(handler)
+        names.append(tool["tool_name"])
+    return names
+
 
 def main():
-    global ssh_key_passphrase_method
+    global ssh_key_passphrase_method, allow_password_env
 
     # 1. Set up command line arguments
-    parser = argparse.ArgumentParser(description="Safe SSH MCP Server")
+    parser = argparse.ArgumentParser(
+        description=f"Safe SSH MCP Server {server_version()}: read-only diagnostics of Linux hosts over SSH.",
+        epilog=help_epilog(),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     parser.add_argument("--transport", choices=["stdio", "sse", "streamable-http"], 
                         help="Override transport type (defaults to config file)")
     parser.add_argument("--host", help="Override host binding")
     parser.add_argument("--port", type=int, help="Override port")
+    parser.add_argument("--man", nargs="?", const="", metavar="TOOL",
+                        help="print the manual page of TOOL and exit; without TOOL, list the pages")
     args = parser.parse_args()
     logger.debug("Parsed start arguments")
+    if args.man is not None:
+        try:
+            text = read_man_page(args.man)
+        except ValueError as e:
+            parser.error(str(e))
+        # through $MANPAGER / $PAGER / less on a terminal, printed as is otherwise
+        if args.man:
+            pydoc.pager(text)
+        else:
+            print(text, end="")
+        return
     # 2. Load config file
     cfg = load_config()
     logger.debug("Loaded config")
@@ -4702,12 +5167,19 @@ def main():
             "Invalid ssh_key_passphrase_method. "
             f"Choose one of: {', '.join(sorted(SSH_KEY_PASSPHRASE_METHODS))}."
         )
+    password_env_setting = cfg.get("allow_password_env", "true").strip().lower()
+    if password_env_setting not in ("true", "false"):
+        parser.error("Invalid allow_password_env: true or false.")
+    allow_password_env = password_env_setting == "true"
     # 3. CLI arguments take priority over config file
     transport_type = args.transport or cfg.get("transport", "stdio")
     host = args.host or cfg.get("host", "127.0.0.1")
     port = args.port or int(cfg.get("port", 4747))
 
-    # 4. Boot the server
+    # 4. Operator-defined tools from CUSTOM_TOOLS_DIR (decision_records/custom_tools.md)
+    register_custom_tools()
+
+    # 5. Boot the server
     if transport_type in ("sse", "streamable-http"):
         # SSE Mode: Print safely to stderr, then start the web server
         print(f"Starting MCP server [{transport_type}] on http://{host}:{port}", file=sys.stderr)

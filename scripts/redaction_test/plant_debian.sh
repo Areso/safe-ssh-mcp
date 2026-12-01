@@ -40,6 +40,11 @@ Environment=REDIS_URL=redis://:ZQU18@localhost:6379/0
 Environment="PGPASSWORD=ZQU19"
 Environment=DATABASE_URL=postgres://u:ZQU20@db/app
 # a comment with password=ZQU21
+# an empty value: the next line is not its value (X- keys are ignored by systemd)
+Environment=STRIPE_KEY=
+X-ZQX20=1
+Environment=API_TOKEN=
+X-ZQX21=1
 UNIT
 cat > /etc/systemd/system/leaktest.service.d/tokens.conf <<'UNIT'
 [Service]
@@ -63,6 +68,8 @@ fill_tokens /etc/systemd/system/leaktest.service /etc/systemd/system/leaktest.se
 systemctl daemon-reload
 systemctl restart leaktest
 systemctl start leakfail || true
+# a failed statement as PostgreSQL logs it (log_min_error_statement = error by default)
+logger -p user.err -t postgres "STATEMENT:  ALTER ROLE app PASSWORD 'ZQJ05'"
 
 # ---- cron: root crontab, /etc/cron.d, /etc/crontab, another user ----
 crontab - <<'CRON'
@@ -82,6 +89,10 @@ DB_PASSWORD=ZQC01
 0 9 * * * /usr/bin/app --db-password ZQC14
 0 10 * * * echo ZQC15 | docker login -u me --password-stdin
 0 11 * * * export API_KEY=ZQC16; /usr/bin/ZQX11
+0 12 * * * /usr/bin/true psql -c "ALTER ROLE app PASSWORD 'ZQC17' VALID UNTIL 'ZQX24'"
+0 13 * * * /usr/bin/true mysql -e "CREATE USER 'u'@'localhost' IDENTIFIED BY 'ZQC18'"
+0 14 * * * /usr/bin/true mysql -e "ALTER USER 'u'@'localhost' IDENTIFIED WITH mysql_native_password BY 'ZQC19'"
+0 15 * * * /usr/bin/true mysql -e "SET PASSWORD FOR 'u'@'localhost' = 'ZQC20'"
 CRON
 cat > /etc/cron.d/leaktest <<'CRON'
 SECRET=ZQD01

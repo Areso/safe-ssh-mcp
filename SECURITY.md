@@ -72,6 +72,11 @@ These are known, documented limits. Please report them as ordinary issues, if at
 - **What the caller is allowed to see.** Whoever can call the server gets the use of its
   SSH credentials on the hosts it can reach, within the fixed tool list. Restricting which
   hosts and users are reachable is up to the operator (SSH keys, accounts, sudoers).
+- **Custom tools.** A `custom_*` tool runs a command the operator wrote in
+  `/etc/safe-ssh-mcp/tools.d/`; what it does is the operator's choice. In scope: loading a
+  file that someone other than root could change, a parameter value that gets past its type
+  check, or a custom tool that replaces a built-in one
+  (see [decision_records/custom_tools.md](decision_records/custom_tools.md)).
 - Vulnerabilities in dependencies (paramiko, fastmcp) that safe-ssh-mcp does not make
   reachable. Report those upstream; do tell us if a dependency bump is needed.
 
@@ -111,8 +116,12 @@ learning about the machines and networks it can reach. These are accepted risks:
   allows them is close to full root; it is not a narrow allowlist.
 - Prefer `stdio`. If you use an HTTP transport, keep it on `127.0.0.1` behind an
   authenticating proxy.
-- Prefer key authentication with `ssh_key_passphrase_method=KEYCHAIN` (ssh-agent) over a
-  password argument: arguments pass through the MCP client and may end up in its logs.
+- Prefer key authentication with `ssh_key_passphrase_method=KEYCHAIN` (ssh-agent). Tools
+  never take a password, only `password_env`, the name of an environment variable of the
+  server that holds it (it must start with `SAFE_SSH_PWD`), and send it only to hosts
+  already in `known_hosts`. The agent picks the name, so it can send any of your
+  `SAFE_SSH_PWD*` passwords to any of those hosts; set `allow_password_env=false` if you
+  use none.
 - Keep `accept_new_hostkey` off and add host keys to `known_hosts` yourself.
 - Remember that tool output goes to the model provider. Redaction lowers the risk; it does
   not remove it.

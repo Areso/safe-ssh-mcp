@@ -49,7 +49,7 @@ def common_ssh_args():
         "host": "testhost",
         "user": "testuser",
         "port": 22,
-        "password": None,
+        "password_env": None,
         "key_path": None,
         "timeout": 20,
         "accept_new_hostkey": False,

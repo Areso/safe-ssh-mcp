@@ -1,6 +1,7 @@
 """Tests for get_host_overview: every section is exactly what its source tool sends."""
 import asyncio
 import inspect
+import os
 
 import pytest
 
@@ -35,10 +36,11 @@ def test_section_names_are_unique():
     assert len(names) == len(set(names))
 
 
-def test_docstring_lists_every_section_with_its_tool():
-    doc = " ".join(mcp_ssh.get_host_overview.__doc__.split())
+def test_man_page_lists_every_section_with_its_tool():
+    with open(os.path.join(os.path.dirname(os.path.dirname(__file__)), "man", "get_host_overview.md")) as f:
+        page = " ".join(f.read().split())
     for name, tool, _ in SECTIONS:
-        assert f"{name} ({tool}" in doc
+        assert f"{name} ({tool}" in page
 
 
 def test_each_section_uses_its_tools_default_timeout(mock_run_ssh_command):
@@ -53,7 +55,7 @@ def test_each_section_uses_its_tools_default_timeout(mock_run_ssh_command):
 # ============================================================
 
 def test_runs_every_section_in_order_with_the_callers_parameters(mock_run_ssh_command):
-    mcp_ssh.get_host_overview(host="h", user="u", port=2222, password="pw", key_path="/k",
+    mcp_ssh.get_host_overview(host="h", user="u", port=2222, password_env="pw", key_path="/k",
                               timeout=7, accept_new_hostkey=True)
     # a given timeout replaces every tool's default
     assert [c.args for c in mock_run_ssh_command.call_args_list] == [

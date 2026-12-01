@@ -60,7 +60,7 @@ import mcp_ssh
     (mcp_ssh.get_crontab_tasks, mcp_ssh.crontab_tasks_cmd()),
     (mcp_ssh.get_cron_jobs, mcp_ssh.cron_jobs_cmd()),
     (mcp_ssh.get_listening_sockets, mcp_ssh.LISTENING_SOCKETS_CMD),
-    (mcp_ssh.get_process_files, mcp_ssh.PROCESS_FILES_CMD),
+    (mcp_ssh.get_process_executable_files, mcp_ssh.PROCESS_EXECUTABLE_FILES_CMD),
     (mcp_ssh.get_journalctl_disk_usage, mcp_ssh.JOURNAL_DISK_USAGE_CMD),
     (mcp_ssh.get_fstab, "cat /etc/fstab"),
     (mcp_ssh.get_mount_problems, mcp_ssh.mount_problems_cmd()),
@@ -81,7 +81,7 @@ def test_tool_forwards_all_ssh_args(mock_run_ssh_command):
         host="myhost",
         user="myuser",
         port=2222,
-        password="secret",
+        password_env="SECRET_PW",
         key_path="/tmp/key",
         timeout=30,
         accept_new_hostkey=True,
@@ -90,7 +90,7 @@ def test_tool_forwards_all_ssh_args(mock_run_ssh_command):
     assert args[0] == "myhost"
     assert args[1] == "myuser"
     assert args[3] == 2222
-    assert args[4] == "secret"
+    assert args[4] == "SECRET_PW"
     assert args[5] == "/tmp/key"
     assert args[6] == 30
     assert args[7] is True
@@ -1991,16 +1991,16 @@ def test_hostname_nothing_works(tmp_path):
     assert "could not read the hostname" in result.stderr
 
 # ============================================================
-# get_process_files — /proc maps, then the owning packages
+# get_process_executable_files — /proc maps, then the owning packages
 # ============================================================
 
-PROCESS_FILES_TOOLS = ("sh", "awk", "readlink", "xargs", "true")
+PROCESS_EXECUTABLE_FILES_TOOLS = ("sh", "awk", "readlink", "xargs", "true")
 
 
-def _run_process_files_cmd(tmp_path, programs, uid="0"):
+def _run_process_executable_files_cmd(tmp_path, programs, uid="0"):
     """Runs the command against the real /proc, with the given fake programs (name -> script
     body) and the few real tools the script needs on PATH."""
-    for name in PROCESS_FILES_TOOLS:
+    for name in PROCESS_EXECUTABLE_FILES_TOOLS:
         (tmp_path / name).symlink_to(shutil.which(name))
     programs = {"id": f"echo {uid}", **programs}
     for name, body in programs.items():
@@ -2008,7 +2008,7 @@ def _run_process_files_cmd(tmp_path, programs, uid="0"):
         f.write_text("#!/bin/sh\n" + body + "\n")
         f.chmod(0o755)
     return subprocess.run(
-        ["/bin/bash", "-c", mcp_ssh.PROCESS_FILES_CMD], capture_output=True, text=True,
+        ["/bin/bash", "-c", mcp_ssh.PROCESS_EXECUTABLE_FILES_CMD], capture_output=True, text=True,
         env={"PATH": str(tmp_path)},
     )
 
@@ -2016,7 +2016,7 @@ def _run_process_files_cmd(tmp_path, programs, uid="0"):
 needs_proc = pytest.mark.skipif(not os.path.exists("/proc/self/maps"), reason="needs Linux /proc")
 # Fake `sudo -n sh -c SCRIPT`: says so, then really runs the script.
 SUDO_RUNS = 'shift; echo "# via sudo"; exec "$@"'
-PROCESS_FILES_NOTE = mcp_ssh.PROCESS_FILES_PLAIN_NOTE + "\n"
+PROCESS_EXECUTABLE_FILES_NOTE = mcp_ssh.PROCESS_EXECUTABLE_FILES_PLAIN_NOTE + "\n"
 
 
 def _parts(stdout):
@@ -2027,22 +2027,23 @@ def _parts(stdout):
 
 
 @needs_proc
-def test_process_files_lists_processes_and_their_files(tmp_path):
-    result = _run_process_files_cmd(tmp_path, {})
+def test_process_executable_files_lists_processes_and_their_files(tmp_path):
+    result = _run_process_executable_files_cmd(tmp_path, {})
     assert result.returncode == 0
     procs, owners_line, owners = _parts(result.stdout)
     assert owners_line == "# owners: unknown (no dpkg, rpm or apk package database)"
     assert owners == []
     assert all(line.split("\t")[0] in ("P", "F") for line in procs)
     process_lines = [line.split("\t") for line in procs if line.startswith("P\t")]
-    assert process_lines and all(len(f) == 4 and f[1].isdigit() and f[3].startswith("/") for f in process_lines)
+    assert process_lines and all(f[1].isdigit() and f[3].startswith("/") for f in process_lines)
+    assert all(len(f) == 4 or f[4:] == ["deleted"] for f in process_lines)
     # every process has at least its own executable mapped
     assert sum(1 for line in procs if line.startswith("F\t/")) >= len(process_lines)
 
 
 @needs_proc
-def test_process_files_dpkg_is_asked_for_both_usr_spellings(tmp_path):
-    result = _run_process_files_cmd(tmp_path, {
+def test_process_executable_files_dpkg_is_asked_for_both_usr_spellings(tmp_path):
+    result = _run_process_executable_files_cmd(tmp_path, {
         "dpkg-query": 'shift; for f in "$@"; do echo "pkg:amd64: $f"; done; exit 1',
     })
     assert result.returncode == 0  # dpkg-query's "no owner" exit code is not the tool's
@@ -2059,9 +2060,9 @@ def test_process_files_dpkg_is_asked_for_both_usr_spellings(tmp_path):
 
 
 @needs_proc
-def test_process_files_rpm_keeps_only_owners_of_mapped_files(tmp_path):
+def test_process_executable_files_rpm_keeps_only_owners_of_mapped_files(tmp_path):
     bash = os.path.realpath("/bin/bash")
-    result = _run_process_files_cmd(tmp_path, {
+    result = _run_process_executable_files_cmd(tmp_path, {
         "rpm": f"printf 'bash\\t{bash}\\nbash\\t/etc/skel/.bashrc\\nother\\t/nonexistent\\n'",
     })
     assert result.returncode == 0
@@ -2071,26 +2072,85 @@ def test_process_files_rpm_keeps_only_owners_of_mapped_files(tmp_path):
 
 
 @needs_proc
-def test_process_files_non_root_goes_through_sudo(tmp_path):
-    result = _run_process_files_cmd(tmp_path, {"sudo": SUDO_RUNS}, uid="1000")
+def test_process_executable_files_non_root_goes_through_sudo(tmp_path):
+    result = _run_process_executable_files_cmd(tmp_path, {"sudo": SUDO_RUNS}, uid="1000")
     assert result.returncode == 0
     assert result.stdout.startswith("# via sudo\nP\t")
-    assert mcp_ssh.PROCESS_FILES_PLAIN_NOTE not in result.stdout
+    assert mcp_ssh.PROCESS_EXECUTABLE_FILES_PLAIN_NOTE not in result.stdout
 
 
 @needs_proc
-def test_process_files_sudo_refused_runs_plain_with_note(tmp_path):
-    result = _run_process_files_cmd(tmp_path, {"sudo": SUDO_REFUSED}, uid="1000")
+def test_process_executable_files_sudo_refused_runs_plain_with_note(tmp_path):
+    result = _run_process_executable_files_cmd(tmp_path, {"sudo": SUDO_REFUSED}, uid="1000")
     assert result.returncode == 0
-    assert result.stdout.startswith(PROCESS_FILES_NOTE + "P\t")
+    assert result.stdout.startswith(PROCESS_EXECUTABLE_FILES_NOTE + "P\t")
     assert "password is required" not in result.stderr
 
 
-def test_process_files_only_the_proc_part_is_escalated():
-    assert '$AS_ROOT sh -c "$PROC"' in mcp_ssh.PROCESS_FILES_CMD
-    assert mcp_ssh.PROCESS_FILES_CMD.count("$AS_ROOT ") == 1
+def test_process_executable_files_only_the_proc_part_is_escalated():
+    assert '$AS_ROOT sh -c "$PROC"' in mcp_ssh.PROCESS_EXECUTABLE_FILES_CMD
+    assert mcp_ssh.PROCESS_EXECUTABLE_FILES_CMD.count("$AS_ROOT ") == 1
     for program in ("dpkg-query", "rpm ", "xargs", mcp_ssh.APK_DB_PATH):
-        assert program not in mcp_ssh.PROCESS_FILES_PROC_SCRIPT
+        assert program not in mcp_ssh.PROCESS_EXECUTABLE_FILES_PROC_SCRIPT
+
+
+# A process whose executable and libssl were replaced after it started (an upgrade), as the
+# kernel shows it in /proc/<pid>/maps: address, permissions, offset, device, inode, path.
+UPGRADED_MAPS = """\
+55d0c0a00000-55d0c0a02000 r--p 00000000 fd:01 13059   /usr/sbin/nginx (deleted)
+55d0c0a02000-55d0c0a06000 r-xp 00002000 fd:01 13059   /usr/sbin/nginx (deleted)
+7f0000000000-7f0000001000 r-xp 00000000 fd:01 2000    /usr/lib/x86_64-linux-gnu/libc.so.6
+7f0000001000-7f0000002000 r--p 00001000 fd:01 2000    /usr/lib/x86_64-linux-gnu/libc.so.6
+7f0000002000-7f0000003000 r-xp 00000000 fd:01 3000    /usr/lib/x86_64-linux-gnu/libssl.so.3 (deleted)
+7f0000003000-7f0000004000 r-xp 00000000 00:01 4000    /memfd:doublemapper (deleted)
+7f0000004000-7f0000005000 rw-s 00000000 fd:01 5000    /var/log/nginx/access.log (deleted)
+7f0000005000-7f0000006000 r--p 00000000 fd:01 6000    /usr/share/zoneinfo/UTC
+7ffd00000000-7ffd00001000 r-xp 00000000 00:00 0       [vdso]
+"""
+CURRENT_MAPS = """\
+5600000000-5600001000 r-xp 00000000 fd:01 7000   /usr/sbin/sshd
+7f0000000000-7f0000001000 r-xp 00000000 fd:01 2000   /usr/lib/x86_64-linux-gnu/libc.so.6
+"""
+
+
+def _run_proc_script(tmp_path, processes):
+    """Runs PROCESS_EXECUTABLE_FILES_PROC_SCRIPT on a fake /proc: {pid: (comm, exe link target, maps)}."""
+    proc = tmp_path / "proc"
+    for pid, (comm, exe, maps) in processes.items():
+        d = proc / str(pid)
+        d.mkdir(parents=True)
+        (d / "comm").write_text(comm + "\n")
+        (d / "exe").symlink_to(exe)
+        (d / "maps").write_text(maps)
+    script = mcp_ssh.PROCESS_EXECUTABLE_FILES_PROC_SCRIPT.replace("/proc/", f"{proc}/")
+    return subprocess.run(["sh", "-c", script], capture_output=True, text=True)
+
+
+def test_process_executable_files_marks_files_replaced_since_they_were_loaded(tmp_path):
+    result = _run_proc_script(tmp_path, {
+        42: ("nginx", "/usr/sbin/nginx (deleted)", UPGRADED_MAPS),
+        43: ("sshd", "/usr/sbin/sshd", CURRENT_MAPS),
+    })
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        "P\t42\tnginx\t/usr/sbin/nginx\tdeleted",
+        "F\t/usr/sbin/nginx\tdeleted",
+        "F\t/usr/lib/x86_64-linux-gnu/libc.so.6",
+        "F\t/usr/lib/x86_64-linux-gnu/libssl.so.3\tdeleted",
+        "F\t/memfd:doublemapper\tdeleted",
+        # not the log (mapped, but not as code) nor zoneinfo; [vdso] is not a file
+        "P\t43\tsshd\t/usr/sbin/sshd",
+        "F\t/usr/sbin/sshd",
+        "F\t/usr/lib/x86_64-linux-gnu/libc.so.6",
+    ]
+
+
+def test_process_executable_files_package_lookup_gets_the_clean_paths(tmp_path):
+    procs = _run_proc_script(tmp_path, {42: ("nginx", "/usr/sbin/nginx (deleted)", UPGRADED_MAPS)}).stdout
+    paths = subprocess.run(["sh", "-c", mcp_ssh.PROCESS_EXECUTABLE_FILES_PATHS], input=procs,
+                           capture_output=True, text=True).stdout.splitlines()
+    assert "/usr/sbin/nginx" in paths and "/usr/lib/x86_64-linux-gnu/libssl.so.3" in paths
+    assert not [p for p in paths if "deleted" in p]
 
 # ============================================================
 # get_listening_sockets — ss, with a netstat fallback
@@ -2999,7 +3059,6 @@ def test_check_http_builds_the_url(mock_run_ssh_command, kwargs, url):
     ({"target_host": "example.com/x"}, mcp_ssh.TCP_TARGET_ERROR),
     ({"target_host": "fe80::1%eth0"}, mcp_ssh.TCP_TARGET_ERROR),
     ({"scheme": "file"}, mcp_ssh.HTTP_SCHEME_ERROR),
-    ({"scheme": "HTTPS"}, mcp_ssh.HTTP_SCHEME_ERROR),
     ({"scheme": "gopher"}, mcp_ssh.HTTP_SCHEME_ERROR),
     ({"target_port": 0}, mcp_ssh.TCP_PORT_ERROR),
     ({"target_port": 65536}, mcp_ssh.TCP_PORT_ERROR),
@@ -3332,7 +3391,7 @@ def test_systemd_unit_definition_builder_quotes_after_double_dash():
 
 
 def test_systemd_unit_definition_forwards_ssh_args(mock_run_ssh_command):
-    mcp_ssh.get_systemd_unit_definition(daemon="nginx", host="h", user="u", port=2222, password="pw",
+    mcp_ssh.get_systemd_unit_definition(daemon="nginx", host="h", user="u", port=2222, password_env="pw",
                                         key_path="/k", timeout=7, accept_new_hostkey=True)
     assert mock_run_ssh_command.call_args[0] == (
         "h", "u", "systemctl cat --no-pager -- nginx", 2222, "pw", "/k", 7, True)

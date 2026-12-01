@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "safe-ssh-mcp"
-version = "0.3.4"
+version = "0.4.0"
 description = "A secure and scoped SSH MCP server for executing safe read-only diagnostic commands over SSH"
 authors = [
   { name="Anton Areso Gladyshev", email="returnstrike@yandex.com" }
@@ -22,12 +22,13 @@ classifiers = [
 ]
 dependencies = [
     "paramiko>=5.0.0,<6",
-    "fastmcp>=3.2.0,<4"
+    "fastmcp>=3.4.11,<4",
+    "pydantic>=2.11.7,<3"
 ]
 
 [project.optional-dependencies]
 dev = [
-    "pytest>=8.0,<9",
+    "pytest>=9.0.3,<10",
     "pytest-mock>=3.14,<4",
     "pytest-cov>=6.0,<7",
     # I like it more when debugging
@@ -35,12 +36,20 @@ dev = [
 ]
 [project.urls]
 "Homepage" = "https://github.com/Areso/safe-ssh-mcp"
+"Documentation" = "https://github.com/Areso/safe-ssh-mcp/tree/master/man"
+"Changelog" = "https://github.com/Areso/safe-ssh-mcp/blob/master/CHANGELOG.md"
+"Issues" = "https://github.com/Areso/safe-ssh-mcp/issues"
 
 [project.scripts]
 safe-ssh-mcp = "mcp_ssh:main"
 
 [tool.setuptools]
 py-modules = ["mcp_ssh"]
+
+# The man pages, installed as <prefix>/share/safe-ssh-mcp/man (mcp_ssh.man_dir finds them):
+# the server serves them as the MCP resources man://<tool>
+[tool.setuptools.data-files]
+"share/safe-ssh-mcp/man" = ["man/*.md"]
 
 [tool.poetry]
 packages = [{include = "mcp_ssh.py"}]

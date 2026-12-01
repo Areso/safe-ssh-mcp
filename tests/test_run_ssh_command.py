@@ -143,7 +143,7 @@ class TestRunSshCommandTimeoutBounds:
         assert mcp_ssh.run_ssh_command("h", "u", "cmd", timeout_s=timeout)["ok"] is True
 
     def test_every_tool_defaults_to_60s(self):
-        tools = [f for f in vars(mcp_ssh).values() if callable(f) and getattr(f, "__module__", None) == "mcp_ssh"
+        tools = [f for f in vars(mcp_ssh).values() if inspect.isfunction(f) and f.__module__ == "mcp_ssh"
                  and "timeout" in inspect.signature(f).parameters and "host" in inspect.signature(f).parameters]
         assert len(tools) > 50
         defaults = {f.__name__: inspect.signature(f).parameters["timeout"].default for f in tools}
@@ -197,14 +197,16 @@ class TestRunSshCommandAuthErrors:
         assert "key" in result["error"].lower()
         assert str(key_file) in result["error"]
 
-    def test_auth_error_with_password(self, mocker):
+    def test_auth_error_with_password(self, mocker, monkeypatch):
+        monkeypatch.setenv("SAFE_SSH_PWD_TEST", "bad-pass")
         mocker.patch(
             "mcp_ssh.get_ssh_client",
             side_effect=paramiko.AuthenticationException(),
         )
-        result = mcp_ssh.run_ssh_command("h", "u", "cmd", password="bad-pass")
+        result = mcp_ssh.run_ssh_command("h", "u", "cmd", password_env="SAFE_SSH_PWD_TEST")
         assert result["ok"] is False
-        assert "password was rejected" in result["error"]
+        assert "password from password_env was rejected" in result["error"]
+        assert "bad-pass" not in result["error"]
 
     def test_auth_error_no_credentials(self, mocker):
         mocker.patch(
@@ -214,6 +216,102 @@ class TestRunSshCommandAuthErrors:
         result = mcp_ssh.run_ssh_command("h", "u", "cmd")
         assert result["ok"] is False
         assert "No valid SSH key or password" in result["error"]
+
+
+PW_VAR = "SAFE_SSH_PWD_TEST"
+PW = "s3cret-Value"
+
+
+class TestPasswordEnv:
+    """password_env names an environment variable of the server; the password itself never
+    passes through the tool call, and goes only to a host already in known_hosts."""
+
+    @pytest.fixture
+    def connect(self, mocker, mock_ssh_client):
+        return mocker.patch("mcp_ssh.get_ssh_client", return_value=mock_ssh_client)
+
+    def test_the_password_is_read_from_the_variable(self, connect, monkeypatch):
+        monkeypatch.setenv(PW_VAR, PW)
+        result = mcp_ssh.run_ssh_command("h", "u", "cmd", password_env=PW_VAR)
+        assert result["ok"] is True
+        assert connect.call_args.args == ("h", "u", 22, PW, None, mcp_ssh.TIMEOUT_DEFAULT_S, False)
+
+    def test_without_it_no_password_is_used(self, connect):
+        mcp_ssh.run_ssh_command("h", "u", "cmd")
+        assert connect.call_args.args[3] is None
+
+    def test_refused_with_accept_new_hostkey(self, connect, monkeypatch):
+        monkeypatch.setenv(PW_VAR, PW)
+        result = mcp_ssh.run_ssh_command("h", "u", "cmd", password_env=PW_VAR, accept_new_hostkey=True)
+        assert result == {"ok": False, "error": mcp_ssh.PASSWORD_ENV_NEW_HOSTKEY_ERROR}
+        connect.assert_not_called()
+
+    @pytest.mark.parametrize("value", [None, ""])
+    def test_an_unset_or_empty_variable_is_an_error(self, connect, monkeypatch, value):
+        if value is None:
+            monkeypatch.delenv(PW_VAR, raising=False)
+        else:
+            monkeypatch.setenv(PW_VAR, value)
+        result = mcp_ssh.run_ssh_command("h", "u", "cmd", password_env=PW_VAR)
+        assert result == {"ok": False, "error": mcp_ssh.PASSWORD_ENV_UNSET_ERROR}
+        connect.assert_not_called()
+
+    @pytest.mark.parametrize("name", ["SAFE_SSH_PWD", "SAFE_SSH_PWD_PROD", "SAFE_SSH_PWD2", "SAFE_SSH_PWD_" + "X" * 115])
+    def test_a_name_with_the_prefix_is_used(self, connect, monkeypatch, name):
+        monkeypatch.setenv(name, PW)
+        assert mcp_ssh.run_ssh_command("h", "u", "cmd", password_env=name)["ok"] is True
+        assert connect.call_args.args[3] == PW
+
+    @pytest.mark.parametrize("name", [
+        # other secrets of the server's environment
+        "PATH", "AWS_SECRET_ACCESS_KEY", "SSH_KEY_PASSPHRASE",
+        # the prefix in another case, in the middle, or cut short
+        "safe_ssh_pwd", "Safe_Ssh_Pwd_X", "X_SAFE_SSH_PWD", "SAFE_SSH_PW", "SAFE_SSH_PASSWORD",
+        # not a variable name
+        "", "SAFE_SSH_PWD-X", "SAFE_SSH_PWD X", "SAFE_SSH_PWD=x", "SAFE_SSH_PWD\n", "SAFE_SSH_PWD_" + "X" * 116,
+        5, True, ["SAFE_SSH_PWD"],
+    ])
+    def test_an_invalid_name_is_an_error(self, connect, monkeypatch, name):
+        if isinstance(name, str) and name.isidentifier():
+            monkeypatch.setenv(name, PW)  # refused even when it is set
+        result = mcp_ssh.run_ssh_command("h", "u", "cmd", password_env=name)
+        assert result == {"ok": False, "error": mcp_ssh.PASSWORD_ENV_NAME_ERROR}
+        connect.assert_not_called()
+
+    def test_turned_off_in_the_config(self, connect, monkeypatch):
+        monkeypatch.setenv(PW_VAR, PW)
+        monkeypatch.setattr(mcp_ssh, "allow_password_env", False)
+        result = mcp_ssh.run_ssh_command("h", "u", "cmd", password_env=PW_VAR)
+        assert result == {"ok": False, "error": mcp_ssh.PASSWORD_ENV_DISABLED_ERROR}
+        connect.assert_not_called()
+
+    def test_turned_off_without_it_still_connects(self, connect, monkeypatch):
+        monkeypatch.setattr(mcp_ssh, "allow_password_env", False)
+        assert mcp_ssh.run_ssh_command("h", "u", "cmd")["ok"] is True
+
+    def test_an_unknown_host_is_refused_before_the_password_is_sent(self, monkeypatch, mocker):
+        # The real client: a host missing from known_hosts fails the host key check,
+        # which comes before authentication
+        monkeypatch.setenv(PW_VAR, PW)
+        client = mocker.patch("mcp_ssh.paramiko.SSHClient").return_value
+        mcp_ssh.run_ssh_command("unknown.example", "u", "cmd", password_env=PW_VAR)
+        policy = client.set_missing_host_key_policy.call_args.args[0]
+        assert isinstance(policy, mcp_ssh.paramiko.RejectPolicy)
+
+
+def test_every_tool_takes_password_env_and_no_password():
+    import asyncio
+    for tool in asyncio.run(mcp_ssh.mcp.list_tools()):
+        assert "password_env" in tool.parameters["properties"], tool.name
+        assert "password" not in tool.parameters["properties"], tool.name
+
+
+def test_every_built_in_tool_is_marked_read_only():
+    import asyncio
+    tools = asyncio.run(mcp_ssh.mcp.list_tools())
+    assert tools
+    for tool in tools:
+        assert tool.annotations is not None and tool.annotations.readOnlyHint is True, tool.name
 
 
 class TestRunSshCommandNetworkErrors:

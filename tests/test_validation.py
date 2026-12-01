@@ -656,7 +656,7 @@ class TestLoginsValidation:
 
 class TestCoredumpsValidation:
     @pytest.mark.parametrize("command", [
-        "debug", "gdb", "dump", "", "LIST", "list; id", "info --output=/tmp/x", None, 1,
+        "debug", "gdb", "dump", "", "list; id", "info --output=/tmp/x", None, 1,
     ])
     def test_command_outside_closed_list_rejected(self, command, mock_run_ssh_command):
         result = mcp_ssh.get_coredumps(host="h", user="u", command=command)
