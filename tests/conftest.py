@@ -29,6 +29,8 @@ os.environ["SAFE_SSH_MCP_LOG_FILE"] = os.path.join(tempfile.mkdtemp(prefix="safe
 
 import mcp_ssh  # noqa: E402  — must come after the patch above
 
+_CONFIG_DIR = tempfile.mkdtemp(prefix="safe-ssh-mcp-tests-config-")
+
 
 # ---------------------------------------------------------------------------
 # Autouse: isolate SSH_POOL between every test
@@ -38,6 +40,16 @@ def isolate_ssh_pool():
     mcp_ssh.SSH_POOL.clear()
     yield
     mcp_ssh.SSH_POOL.clear()
+
+
+# ---------------------------------------------------------------------------
+# Autouse: no test reads /etc/safe-ssh-mcp/config.ini or creates the user's
+# ~/.config/safe-ssh-mcp/config.ini (main() creates it when no config file exists)
+# ---------------------------------------------------------------------------
+@pytest.fixture(autouse=True)
+def isolate_config_files(monkeypatch):
+    monkeypatch.setattr(mcp_ssh, "ETC_CONFIG_FILE", os.path.join(_CONFIG_DIR, "etc", "config.ini"))
+    monkeypatch.setattr(mcp_ssh, "USER_CONFIG_FILE", os.path.join(_CONFIG_DIR, "home", "config.ini"))
 
 
 # ---------------------------------------------------------------------------

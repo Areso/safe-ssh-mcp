@@ -189,9 +189,99 @@ mcp = FastMCP("SRE Collector", instructions=SERVER_INSTRUCTIONS)
 READ_ONLY = {"readOnlyHint": True}
 
 
+# The [server] settings and their values when the config file does not set them. The tracked
+# mcp_config.ini sets the same values (tests/test_config.py checks it).
+CONFIG_DEFAULTS = {
+    "transport": "stdio",
+    "host": "127.0.0.1",
+    "port": "4747",
+    "ssh_key_passphrase_method": "ENV_VAR",
+    "allow_password_env": "true",
+}
+TRANSPORTS = ("stdio", "sse", "streamable-http")
+# The server reads one config file: the first of config_files() that exists. Only root can
+# change the one in /etc, so only it can keep a setting (allow_password_env=false) from the
+# agent, which runs as the user. See decision_records/config_sources.md.
+ETC_CONFIG_FILE = "/etc/safe-ssh-mcp/config.ini"
+USER_CONFIG_FILE = "~/.config/safe-ssh-mcp/config.ini"
+
+
+class ConfigError(Exception):
+    """A config file that cannot be used; the message says why."""
+
+
 def config_file_path() -> str:
-    """mcp_config.ini next to this file: in site-packages for a pip or uvx install."""
+    """mcp_config.ini next to this file: the tracked one in a git clone; a pip or uvx install
+    has none."""
     return os.path.join(os.path.dirname(os.path.abspath(__file__)), "mcp_config.ini")
+
+
+def config_files() -> List[str]:
+    """The config files the server looks for, in order. /etc only where files have owners
+    (not on Windows), as for custom tools."""
+    files = [ETC_CONFIG_FILE] if hasattr(os, "geteuid") else []
+    return files + [config_file_path(), os.path.expanduser(USER_CONFIG_FILE)]
+
+
+def find_config_file() -> Optional[str]:
+    """The first of config_files() that exists, or None. A broken symlink counts, so that a
+    broken file in /etc stops the server instead of letting it read the next one."""
+    return next((path for path in config_files() if os.path.lexists(path)), None)
+
+
+def config_template() -> str:
+    """The text of the config file the server creates in ~/.config: every setting commented
+    out with its default, so that a default changed by a later version still applies."""
+    d = CONFIG_DEFAULTS
+    return f"""\
+# safe-ssh-mcp settings. The server reads the first of these files that exists:
+#   {ETC_CONFIG_FILE} (must be owned by root and writable only by root)
+#   mcp_config.ini next to mcp_ssh.py (a git clone)
+#   {USER_CONFIG_FILE} (created with this text when none exists)
+# A setting that is missing or commented out takes the default shown. safe-ssh-mcp --help
+# shows which file is read. Restart the MCP server after a change.
+
+[server]
+# stdio, sse or streamable-http; --transport overrides it
+#transport={d['transport']}
+# The address and port sse and streamable-http listen on; --host and --port override them
+#host={d['host']}
+#port={d['port']}
+# Where the passphrase of the key in key_path comes from: ENV_VAR (the SSH_KEY_PASSPHRASE
+# environment variable) or KEYCHAIN (the keys loaded in ssh-agent; key_path is not read)
+#ssh_key_passphrase_method={d['ssh_key_passphrase_method']}
+# true or false: tools take password_env, the name of an environment variable of this server
+# that holds the SSH password and starts with {PASSWORD_ENV_PREFIX}. The password is sent only
+# to hosts already in known_hosts. An agent running as you can edit this file: to make false
+# stick, set it in {ETC_CONFIG_FILE}.
+#allow_password_env={d['allow_password_env']}
+"""
+
+
+def create_user_config() -> Optional[str]:
+    """Writes config_template() to USER_CONFIG_FILE, for when no config file exists: a pip or
+    uvx install then has a file to edit that upgrades leave alone. Returns its path, or None
+    when it cannot be written (the built-in defaults apply)."""
+    path = os.path.expanduser(USER_CONFIG_FILE)
+    if path.startswith("~"):
+        logger.warning(f"no home directory: not creating {USER_CONFIG_FILE}; using the built-in defaults")
+        return None
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+    except OSError as e:
+        logger.warning(f"cannot create the config file {path}: {e}; using the built-in defaults")
+        return None
+    try:
+        # "x": another server starting at the same time may have just created it
+        with open(path, "x", encoding="utf-8") as f:
+            f.write(config_template())
+    except FileExistsError:
+        return path
+    except OSError as e:
+        logger.warning(f"cannot create the config file {path}: {e}; using the built-in defaults")
+        return None
+    logger.info(f"created the config file {path}, every setting commented out with its default")
+    return path
 
 
 # Where pyproject.toml's data-files put the man pages, under the install prefix
@@ -262,8 +352,19 @@ def help_epilog() -> str:
     """The end of --help: the files and environment variables the server reads, and where
     the docs are. An install from PyPI has only mcp_ssh.py, so this is where a person, or an
     agent with a shell, can find them."""
-    config = config_file_path()
-    config_state = "found" if os.path.isfile(config) else "not found: built-in defaults"
+    used = find_config_file()
+    config_lines = []
+    for path in config_files():
+        if path == used:
+            state = "read"
+        elif os.path.lexists(path):
+            state = "found, not read"
+        elif used is None and path == os.path.expanduser(USER_CONFIG_FILE):
+            state = "not found: the server creates it, with the defaults commented out"
+        else:
+            state = "not found"
+        config_lines.append(f"                {path} ({state})")
+    config_state = "\n".join(config_lines)
     if not hasattr(os, "geteuid"):
         tools_state = "not supported on this platform"
     else:
@@ -280,7 +381,8 @@ def help_epilog() -> str:
     else:
         man_state = f"{man} ({len(man_page_names(man))} pages: --man TOOL, MCP resources man://<tool>)"
     return f"""files:
-  config        {config} ({config_state})
+  config        the first of these that exists:
+{config_state}
   man pages     {man_state}
   custom tools  {CUSTOM_TOOLS_DIR}/*.toml ({tools_state}); loaded only if root alone can change them
   log           {log}
@@ -296,19 +398,28 @@ docs:
 """
 
 
-def load_config():
+def load_config(path: Optional[str], trusted_uids: Tuple[int, ...] = (0,)) -> Dict[str, str]:
+    """The [server] settings of the config file at path over CONFIG_DEFAULTS (CONFIG_DEFAULTS
+    when path is None). Raises ConfigError when the file cannot be read, or, for the file in
+    /etc, when someone other than root could change it (checked as custom tools are)."""
+    settings = dict(CONFIG_DEFAULTS)
+    if path is None:
+        return settings
     config = configparser.ConfigParser()
-    # Default values
-    settings = {
-        "transport": "stdio",  # streamable-http, http, sse, stdio
-        "host": "127.0.0.1",
-        "port": "8000"
-    }
-    config_file_name = config_file_path()
-    if os.path.exists(config_file_name):
-        config.read(config_file_name)
-        if "server" in config:
-            settings.update(dict(config.items("server")))     
+    try:
+        if path == ETC_CONFIG_FILE:
+            error = untrusted_path_error(os.path.dirname(path), trusted_uids)
+            if error:
+                raise ConfigError(f"cannot use {path}: {error}")
+            text = read_trusted_file(path, trusted_uids).decode("utf-8")
+        else:
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+        config.read_string(text, source=path)
+    except (CustomToolsError, OSError, UnicodeDecodeError, configparser.Error) as e:
+        raise ConfigError(f"cannot use {path}: {e}") from e
+    if "server" in config:
+        settings.update(config.items("server"))
     return settings
 
 # ---- SSH helpers ----
@@ -318,7 +429,8 @@ SSH_KEY_PASSPHRASE_METHODS = {
     SSH_KEY_PASSPHRASE_METHOD_ENV_VAR,
     SSH_KEY_PASSPHRASE_METHOD_KEYCHAIN,
 }
-ssh_key_passphrase_method = SSH_KEY_PASSPHRASE_METHOD_ENV_VAR
+# main() sets it from the config file; this is the value until then (tests, direct calls)
+ssh_key_passphrase_method = CONFIG_DEFAULTS["ssh_key_passphrase_method"]
 
 
 def get_ssh_auth_options(key_path: Optional[str]) -> Dict[str, Any]:
@@ -347,17 +459,17 @@ def get_ssh_auth_options(key_path: Optional[str]) -> Dict[str, Any]:
 
 # Tools take password_env, the NAME of an environment variable of this server that holds
 # the SSH password, never the password itself: a password the model passes ends up in its
-# context, the provider's logs and the client's transcript. allow_password_env in
-# mcp_config.ini turns it off (on when the file or the setting is missing). The password
+# context, the provider's logs and the client's transcript. allow_password_env in the
+# config file turns it off (on when the file or the setting is missing). The password
 # goes only to a host whose key is already in known_hosts, and no setting changes that
 # (decision_records/password_env.md). Only variables named SAFE_SSH_PWD... can be used, so
 # the agent cannot send another secret of the server's environment (AWS_SECRET_ACCESS_KEY,
-# SSH_KEY_PASSPHRASE) as a password.
-allow_password_env = True
+# SSH_KEY_PASSPHRASE) as a password. main() sets it from the config file.
+allow_password_env = CONFIG_DEFAULTS["allow_password_env"] == "true"
 PASSWORD_ENV_PREFIX = "SAFE_SSH_PWD"
 PASSWORD_ENV_NAME_PATTERN = re.compile(rf"{PASSWORD_ENV_PREFIX}[A-Za-z0-9_]{{0,116}}")
 PASSWORD_ENV_DISABLED_ERROR = (
-    "password_env is turned off on this server (allow_password_env=false in mcp_config.ini). "
+    "password_env is turned off on this server (allow_password_env=false in its config file). "
     "Use key authentication: key_path, or the keys in ssh-agent."
 )
 PASSWORD_ENV_NAME_ERROR = (
@@ -5156,25 +5268,38 @@ def main():
         else:
             print(text, end="")
         return
-    # 2. Load config file
-    cfg = load_config()
-    logger.debug("Loaded config")
-    ssh_key_passphrase_method = cfg.get(
-        "ssh_key_passphrase_method", SSH_KEY_PASSPHRASE_METHOD_ENV_VAR
-    ).strip().upper()
+    # 2. Load the config file: the first of /etc, next to mcp_ssh.py and ~/.config that
+    # exists; the one in ~/.config is created when none does
+    config_path = find_config_file() or create_user_config()
+    try:
+        cfg = load_config(config_path)
+    except ConfigError as e:
+        parser.error(str(e))
+    logger.info(f"config: {config_path or 'none, the built-in defaults'}")
+
+    def setting(name: str) -> str:
+        return cfg.get(name, CONFIG_DEFAULTS[name]).strip()
+
+    ssh_key_passphrase_method = setting("ssh_key_passphrase_method").upper()
     if ssh_key_passphrase_method not in SSH_KEY_PASSPHRASE_METHODS:
         parser.error(
-            "Invalid ssh_key_passphrase_method. "
+            f"Invalid ssh_key_passphrase_method in {config_path}. "
             f"Choose one of: {', '.join(sorted(SSH_KEY_PASSPHRASE_METHODS))}."
         )
-    password_env_setting = cfg.get("allow_password_env", "true").strip().lower()
+    password_env_setting = setting("allow_password_env").lower()
     if password_env_setting not in ("true", "false"):
-        parser.error("Invalid allow_password_env: true or false.")
+        parser.error(f"Invalid allow_password_env in {config_path}: true or false.")
     allow_password_env = password_env_setting == "true"
+    transport_setting = setting("transport").lower()
+    if transport_setting not in TRANSPORTS:
+        parser.error(f"Invalid transport in {config_path}: {', '.join(TRANSPORTS)}.")
+    port_setting = setting("port")
+    if not (re.fullmatch(r"[0-9]{1,5}", port_setting) and 0 < int(port_setting) < 65536):
+        parser.error(f"Invalid port in {config_path}: a number from 1 to 65535.")
     # 3. CLI arguments take priority over config file
-    transport_type = args.transport or cfg.get("transport", "stdio")
-    host = args.host or cfg.get("host", "127.0.0.1")
-    port = args.port or int(cfg.get("port", 4747))
+    transport_type = args.transport or transport_setting
+    host = args.host or setting("host")
+    port = args.port or int(port_setting)
 
     # 4. Operator-defined tools from CUSTOM_TOOLS_DIR (decision_records/custom_tools.md)
     register_custom_tools()

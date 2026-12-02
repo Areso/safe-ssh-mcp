@@ -135,6 +135,7 @@ class TestManOption:
     def run(self, monkeypatch, capsys):
         def never(*args, **kwargs):
             raise AssertionError("--man must not load the config or start the server")
+        monkeypatch.setattr(mcp_ssh, "create_user_config", never)
         monkeypatch.setattr(mcp_ssh, "load_config", never)
         monkeypatch.setattr(mcp_ssh.mcp, "run", never)
 

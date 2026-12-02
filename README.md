@@ -148,15 +148,30 @@ they are slash commands, `/mcp__<server name>__<prompt>` followed by the argumen
 /mcp__safe-ssh-mcp__disk_full myserver.mydomain.pro root /var /Users/myUser/.ssh/id_rsa
 ```
 
+## Config file
+The server reads one config file, the first of these that exists:
+
+1. `/etc/safe-ssh-mcp/config.ini`: must be owned by root and writable only by root, and so
+   must every directory above it (checked as for custom tools), or the server does not
+   start. Only this file can keep a setting from an agent that runs as you:
+   `allow_password_env=false` set here sticks.
+2. `mcp_config.ini` next to `mcp_ssh.py`: the tracked file of a git clone.
+3. `~/.config/safe-ssh-mcp/config.ini`: created at the first start when none of these
+   exists, with every setting commented out at its default. Upgrades and `uvx` leave it alone.
+
+A setting the file does not set takes its default: `transport=stdio`, `host=127.0.0.1`,
+`port=4747`, `ssh_key_passphrase_method=ENV_VAR`, `allow_password_env=true`. A value the
+server does not accept stops it. Restart the MCP server after a change.
+
 ## Means of connection
-`safe-ssh-mcp --help` shows the config file, man pages, custom tools directory and log
+`safe-ssh-mcp --help` shows the config files, man pages, custom tools directory and log
 file this install uses (and whether they exist), the environment variables it reads, and
 links to these docs. `safe-ssh-mcp --man TOOL` prints a tool's manual (`--man` alone lists
 the pages; `uvx safe-ssh-mcp --man TOOL` works too).
 
 The server supports SSH account-password authentication and private-key
-authentication. Configure the private-key passphrase source in
-`mcp_config.ini`:
+authentication. Configure the private-key passphrase source in the
+[config file](#config-file):
 
 ```ini
 # ENV_VAR (SSH_KEY_PASSPHRASE) or KEYCHAIN (ssh-agent)
@@ -168,8 +183,9 @@ ssh_key_passphrase_method=ENV_VAR
    `password_env="SAFE_SSH_PWD_PROD"`, so the password itself never passes through
    the model. It is sent only to a host
    whose key is already in `~/.ssh/known_hosts` (`password_env` with
-   `accept_new_hostkey=True` is refused). `allow_password_env=false` in
-   `mcp_config.ini` turns it off. Do not use this for a private-key passphrase.
+   `accept_new_hostkey=True` is refused). `allow_password_env=false` in the config
+   file turns it off; set it in `/etc/safe-ssh-mcp/config.ini`, so that an agent cannot
+   turn it back on. Do not use this for a private-key passphrase.
 
    ```json
    "safe-ssh-mcp": {"command": "safe-ssh-mcp", "env": {"SAFE_SSH_PWD_PROD": "..."}}
@@ -212,7 +228,7 @@ ssh_key_passphrase_method=ENV_VAR
    ssh-add -l
    ```
 
-   After changing `mcp_config.ini`, restart the MCP server in Cursor (or fully
+   After changing the config file, restart the MCP server in Cursor (or fully
    quit and reopen Cursor). When invoking a tool in `KEYCHAIN` mode, omit
    `key_path`; the agent selects from its loaded identities.
 
@@ -236,7 +252,7 @@ so restrict access to the process and avoid putting it in source control.
 
 ## Project Contents
 1. mcp_ssh.py - the SSH MCP server
-2. mcp_config.ini - the server's config
+2. mcp_config.ini - the server's config in a git clone (see [Config file](#config-file))
 3. check_health_sse.py - check the server's tools and either it's up (sse transport)
 4. check_health_stdio.py - check the server's tools and either it's up (stdio transport)
 5. [tools.md](https://github.com/Areso/safe-ssh-mcp/blob/master/tools.md) - every tool with its short description
@@ -269,7 +285,7 @@ day to day with Claude Code. Setup notes above for Cursor; an example config for
 ## STDIO vs HTTP/SSE
 The default transport is `stdio`: the MCP client starts the server as a local process, and nothing listens on the network.
 
-The HTTP transports (`streamable-http`, `sse`; set in `mcp_config.ini`) are meant to run behind a reverse proxy, which handles authentication and TLS (mTLS, OIDC, or basic auth over TLS, whatever your setup uses).  
+The HTTP transports (`streamable-http`, `sse`; `transport` in the config file, or `--transport`) are meant to run behind a reverse proxy, which handles authentication and TLS (mTLS, OIDC, or basic auth over TLS, whatever your setup uses).  
 The server itself does not authenticate requests, so it binds to `127.0.0.1` by default: expose it only through the proxy, as its callers get
 the use of this server's SSH keys.
 

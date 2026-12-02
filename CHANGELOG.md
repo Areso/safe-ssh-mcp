@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > **Pre-1.0 note:** While the version is `0.x`, the tool surface (tool names and
 > parameters) is still considered unstable and may change between minor releases.
-## 0.4.0 - 2026-12-01
+## 0.4.0 - 2026-12-02
 ### Added
 - Custom tools: TOML files in `/etc/safe-ssh-mcp/tools.d/` add `custom_<name>` tools at
   startup: an operator-written command with `{{...}}` parameters of type `int`, `enum` or
@@ -23,7 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   filesystem (each file once). `path` finds who holds files under a directory or mount
   point. Names and sizes only, never contents; nothing is truncated or closed. See
   [decision_records/get_open_files.md](decision_records/get_open_files.md).
-- `safe-ssh-mcp --help` shows the version, the config file, custom tools directory and log
+- `safe-ssh-mcp --help` shows the version, the config files, custom tools directory and log
   file this install uses (and whether they exist), the environment variables the server
   reads (`SAFE_SSH_PWD*`, `SSH_KEY_PASSPHRASE`, `SAFE_SSH_MCP_LOG_FILE` / `_LEVEL`), and the
   docs. An install from PyPI has only `mcp_ssh.py`, so this is where to find them.
@@ -67,8 +67,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   process runs as code (its executable and shared libraries), not the files it has open,
   and the old name suggested the latter. Same parameters. Update client configs that name
   the tool (allow lists, permission rules, prompts).
+- The config file: the server reads the first of `/etc/safe-ssh-mcp/config.ini`,
+  `mcp_config.ini` next to `mcp_ssh.py` (a git clone) and `~/.config/safe-ssh-mcp/config.ini`
+  that exists, and only that one. Before, it read only `mcp_config.ini` next to
+  `mcp_ssh.py`, which a pip or uvx install does not have, so `ssh_key_passphrase_method`
+  and `allow_password_env` could not be set there. When no file exists, the server creates
+  the one in `~/.config` at start, every setting commented out with its default; upgrades
+  and `uvx` leave it alone. The file in `/etc` must be owned by root and writable only by
+  root, with every directory above it (as `tools.d`), or the server does not start; only it
+  can keep `allow_password_env=false` from an agent that runs as the user. `--help` lists
+  the three and which one is read. See
+  [decision_records/config_sources.md](decision_records/config_sources.md).
+- Every setting of the config file is checked: an unknown `transport` (`http`, a typo) ran
+  stdio, and a `port` that is not a number crashed the start; now both stop the server
+  with a message naming the file, as `allow_password_env` and `ssh_key_passphrase_method`
+  already did.
 
 ### Fixed
+- The built-in default port was 8000, but `mcp_config.ini` said 4747, so an install
+  without a config file (pip, uvx) listened on 8000 with `--transport sse` or
+  `streamable-http`, and a git clone on 4747. It is 4747 everywhere now, from one list of
+  defaults (`CONFIG_DEFAULTS`).
 - Redaction over-reached across a line break: a name with an empty value at the end of a
   line (`Master_SSL_Key:`, `Environment=API_TOKEN=`) took the start of the next line as its
   value and hid it (`Seconds_Behind_Master: 0` in `SHOW REPLICA STATUS`). A name and its
@@ -99,7 +118,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its context, the provider's logs and the client's transcript; a variable name does not.
   The password is sent only to a host whose key is already in `known_hosts`: `password_env`
   with `accept_new_hostkey=True` is refused, and no setting changes that. On by default;
-  `allow_password_env=false` in `mcp_config.ini` turns it off. A client that still passes
+  `allow_password_env=false` in the config file turns it off. A client that still passes
   `password` gets a validation error. See
   [decision_records/password_env.md](decision_records/password_env.md).
 - Require `fastmcp>=3.4.11` (was `>=3.2.0`): FastMCP 3.0.0–3.4.9 have

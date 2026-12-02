@@ -141,7 +141,7 @@ contents ([redact_lockfiles.md](redact_lockfiles.md)), container logs (`get_cric
 |---|---|
 | A generic `read_file(path)`, redacted | Any file the SSH user can read, in any format; redaction cannot be trusted on unknown formats |
 | `tail` of log files by path | The same problem for `/var/log`, which also holds application logs with request data |
-| Files allow-listed by the operator in `mcp_config.ini`, off by default, tail-only, redacted | Not built. If file reading comes back, start from this: the operator, not the model, chooses what is exposed |
+| Files allow-listed by the operator in `/etc/safe-ssh-mcp/config.ini`, off by default, tail-only, redacted | Not built. If file reading comes back, start from this: the operator, not the model, chooses what is exposed |
 
 ## Where
 

@@ -42,10 +42,11 @@ and host away from the agent.
 ## 4. On by default; allow_password_env=false turns it off
 
 Why: password login worked before 0.4.0, and renaming the argument already breaks clients
-that pass `password`; turning it off by default would break the rest. A missing
-`mcp_config.ini` (a pip or uvx install ships none) or a missing setting means on. The value
-is strict (`true` or `false`); anything else stops the server, so a typo cannot leave it in
-a state nobody chose.
+that pass `password`; turning it off by default would break the rest. A missing config
+file or a missing setting means on. The value is strict (`true` or `false`); anything else
+stops the server, so a typo cannot leave it in a state nobody chose. Set to `false` in
+`/etc/safe-ssh-mcp/config.ini`, it sticks: then the files the user, and so the agent, can
+write are not read ([config_sources.md](config_sources.md)).
 
 ## 5. Errors say what to do, never the value
 
