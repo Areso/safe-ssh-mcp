@@ -1,0 +1,14 @@
+{
+  "name": "safe-ssh-mcp",
+  "version": "0.4.0",
+  "description": "Read-only diagnostics of Linux hosts over SSH",
+  "author": { "name": "Anton Areso Gladyshev" },
+  "license": "AGPL-3.0-or-later",
+  "mcpServers": {
+    "safe-ssh-mcp": {
+      "command": "uvx",
+      "args": ["safe-ssh-mcp==0.4.0"],
+      "env": { "FASTMCP_CHECK_FOR_UPDATES": "off" }
+    }
+  }
+}

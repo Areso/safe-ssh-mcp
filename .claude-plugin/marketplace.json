@@ -1,0 +1,12 @@
+{
+  "name": "areso",
+  "owner": { "name": "Anton Areso Gladyshev" },
+  "description": "safe-ssh-mcp: read-only diagnostics of Linux hosts over SSH",
+  "plugins": [
+    {
+      "name": "safe-ssh-mcp",
+      "source": "./plugin",
+      "description": "Read-only diagnostics of Linux hosts over SSH"
+    }
+  ]
+}
