@@ -5,7 +5,7 @@
   "plugins": [
     {
       "name": "safe-ssh-mcp",
-      "source": "./plugin",
+      "source": "./claude_plugin",
       "description": "Read-only diagnostics of Linux hosts over SSH"
     }
   ]

@@ -4,6 +4,7 @@
   "description": "Read-only diagnostics of Linux hosts over SSH",
   "author": { "name": "Anton Areso Gladyshev" },
   "license": "AGPL-3.0-or-later",
+  "icon": "./.claude-plugin/icon.png",
   "mcpServers": {
     "safe-ssh-mcp": {
       "command": "uvx",
